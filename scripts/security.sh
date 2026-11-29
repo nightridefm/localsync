@@ -38,6 +38,7 @@ if [[ -z "${SKIP_FUZZ:-}" ]]; then
 		internal/wire:FuzzValues \
 		internal/wire:FuzzDecodePatch \
 		internal/rules:FuzzRestrictionLiterals \
+		internal/rules:FuzzRowEvalParity \
 		internal/engine:FuzzSimpleProtocolParam; do
 		pkg="./${target%%:*}"
 		name="${target##*:}"

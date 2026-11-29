@@ -41,12 +41,30 @@ type restriction struct {
 
 // change is one row change as routed: new may have columns whose value was
 // not sent (unchanged TOAST without a FULL old row), marked in unknown.
-// oldKeyOnly: old holds only the replica identity key (DEFAULT identity).
+// oldKeyOnly: old's values are unknown beyond the replica identity key
+// (DEFAULT identity): old holds only the key, or is nil for an update.
 type change struct {
 	lsn        uint64
 	old, new   rules.Row
 	unknown    []bool
 	oldKeyOnly bool
+	// The rows' encoded keys (ok: the row is there and its key encodes).
+	// Every unit of a rule shares its projection, so route encodes them
+	// once per rule (keyed) instead of once per unit.
+	oldKey, newKey string
+	oldOK, newOK   bool
+}
+
+// keyed encodes the change's keys with u's projection.
+func (c *change) keyed(u *Unit) {
+	c.oldKey, c.oldOK = "", false
+	c.newKey, c.newOK = "", false
+	if c.old != nil {
+		c.oldKey, c.oldOK = u.pk(c.old)
+	}
+	if c.new != nil {
+		c.newKey, c.newOK = u.pk(c.new)
+	}
 }
 
 type unitState uint8
@@ -63,7 +81,11 @@ type Unit struct {
 	ref    uint32
 	a      *rules.Analysis
 	params []string // positional values for a.Params
-	proj   wire.Projection
+	// vals are the canonical operand values (Analysis.Slots), computed by
+	// Postgres in the unit's first query; nil until then, and row-local
+	// predicates are not evaluated before (evaluable).
+	vals []string
+	proj wire.Projection
 	// qproj encodes query result rows, which arrive in projection order.
 	qproj wire.Projection
 
@@ -348,23 +370,17 @@ func (u *Unit) fastChange(c change) {
 		u.fetch(c)
 		return
 	}
-	var newKey string
-	if c.new != nil {
-		k, ok := u.pk(c.new)
-		if !ok {
-			return
-		}
-		newKey = k
+	if c.new != nil && !c.newOK {
+		return
 	}
-	if c.old != nil {
-		if oldKey, ok := u.pk(c.old); ok && (c.new == nil || oldKey != newKey) {
-			u.remove(oldKey)
-		}
+	newKey := c.newKey
+	if c.oldOK && (c.new == nil || c.oldKey != newKey) {
+		u.remove(c.oldKey)
 	}
 	if c.new == nil {
 		return
 	}
-	if u.a.Pred == nil || u.a.Pred.Eval(c.new, u.params) == rules.True {
+	if u.a.Pred == nil || u.a.Pred.Eval(c.new, u.vals) == rules.True {
 		if !u.put(c.new, c.unknown) {
 			u.fetch(c)
 		}
@@ -373,8 +389,15 @@ func (u *Unit) fastChange(c change) {
 	}
 }
 
-func notTrue(e rules.Expr, row rules.Row, params []string) bool {
-	return row == nil || e.Eval(row, params) != rules.True
+func notTrue(e rules.Expr, row rules.Row, vals []string) bool {
+	return row == nil || e.Eval(row, vals) != rules.True
+}
+
+// evaluable: the unit's row-local predicates can be evaluated. Before its
+// operands are canonical, narrowing is skipped (every change becomes a
+// restriction, a superset) and fast changes buffer until the unit is ready.
+func (u *Unit) evaluable() bool {
+	return len(u.a.Slots) == 0 || u.vals != nil
 }
 
 // ownChange routes a change of the rule's own table.
@@ -387,14 +410,36 @@ func (u *Unit) ownChange(c change) {
 		u.fastChange(c)
 		return
 	}
-	if !c.oldKeyOnly && !u.predicateNeedsUnknown(c.unknown) {
+	if len(u.a.OwnNarrow) > 0 && u.evaluable() && !u.predicateNeedsUnknown(c.unknown) && u.oldOut(c) {
 		for _, e := range u.a.OwnNarrow {
-			if notTrue(e, c.old, u.params) && notTrue(e, c.new, u.params) {
+			if (c.oldKeyOnly || notTrue(e, c.old, u.vals)) && notTrue(e, c.new, u.vals) {
 				return
 			}
 		}
 	}
 	u.addRestriction(u.pkRestriction(c))
+}
+
+// oldOut: the change's old row may be outside the unit as far as narrowing
+// can tell. With its values known, narrowing tests them. Without (key
+// only), it was in the unit exactly when its key is a member, which holds
+// while the unit is settled: ready, nothing pending, no query out.
+func (u *Unit) oldOut(c change) bool {
+	if !c.oldKeyOnly {
+		return true
+	}
+	if u.state != ready || u.inflight || len(u.pending) > 0 {
+		return false
+	}
+	key, ok := c.oldKey, c.oldOK
+	if c.old == nil {
+		key, ok = c.newKey, c.newOK // an update that kept its key
+	}
+	if !ok {
+		return false
+	}
+	_, member := u.members[key]
+	return !member
 }
 
 // contentChange routes an update that changed none of the columns the
@@ -407,20 +452,18 @@ func (u *Unit) contentChange(c change) {
 		u.ownChange(c)
 		return
 	}
-	oldKey, ok1 := u.pk(c.old)
-	newKey, ok2 := u.pk(c.new)
-	if !ok1 || !ok2 || oldKey != newKey {
+	if !c.oldOK || !c.newOK || c.oldKey != c.newKey {
 		u.ownChange(c)
 		return
 	}
-	if _, member := u.members[newKey]; member {
+	if _, member := u.members[c.newKey]; member {
 		u.put(c.new, c.unknown)
 	}
 }
 
 // depChange routes a change of a table inside the rule's subqueries.
 func (u *Unit) depChange(lsn uint64, o *rules.Occurrence, t *catalog.Table, old, new rules.Row) {
-	if o.Narrow != nil && notTrue(o.Narrow, old, u.params) && notTrue(o.Narrow, new, u.params) {
+	if o.Narrow != nil && u.evaluable() && notTrue(o.Narrow, old, u.vals) && notTrue(o.Narrow, new, u.vals) {
 		return
 	}
 	if o.Full {

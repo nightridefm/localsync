@@ -456,7 +456,10 @@ func (e *Engine) route(t *repl.Txn) {
 		if !ok {
 			continue
 		}
-		ch := change{lsn: t.Commit, old: e.rowOf(c.Rel, tbl, c.Old), new: e.rowOf(c.Rel, tbl, c.New), oldKeyOnly: c.OldKeyOnly}
+		// An update with no old tuple (DEFAULT identity, key unchanged) says
+		// nothing about the old values either: it is key-only too, so
+		// nothing narrows it as if the row had not been there before.
+		ch := change{lsn: t.Commit, old: e.rowOf(c.Rel, tbl, c.Old), new: e.rowOf(c.Rel, tbl, c.New), oldKeyOnly: c.OldKeyOnly || c.Kind == 'U' && c.Old == nil}
 		if ch.new != nil && c.Unchanged != nil {
 			// Unchanged TOAST values are not sent. A FULL old row has them;
 			// otherwise (DEFAULT identity) they are unknown, and units keep a
@@ -483,13 +486,21 @@ func (e *Engine) route(t *repl.Txn) {
 		update := c.Kind == 'U' && ch.old != nil && !ch.oldKeyOnly && ch.new != nil
 		for _, a := range e.byTable[tbl.Name] {
 			content := update && sameCols(ch.old, ch.new, a.RefCols[tbl.Name]) && !unknownIn(ch.unknown, a.RefCols[tbl.Name])
+			kc, keyed := ch, false
 			for u := range e.byRule[a] {
-				if content {
-					u.contentChange(ch)
-				} else {
-					u.ownChange(ch)
+				if !keyed {
+					kc.keyed(u)
+					keyed = true
 				}
-				touched[u] = struct{}{}
+				if content {
+					u.contentChange(kc)
+				} else {
+					u.ownChange(kc)
+				}
+				// Only a unit this transaction gave ops has an entry to close.
+				if len(u.cur) > 0 {
+					touched[u] = struct{}{}
+				}
 			}
 		}
 		for _, d := range e.byDep[tbl.Name] {
@@ -591,6 +602,9 @@ func (e *Engine) schedule() {
 	}
 	qs := e.next
 	e.next = nil
+	for _, q := range qs {
+		q.canon = !q.u.evaluable()
+	}
 	e.roundBusy = true
 	go e.runRound(context.Background(), qs)
 }
@@ -723,6 +737,9 @@ func (e *Engine) resolve(q *query) {
 	if q.err != nil {
 		e.failed(q)
 		return
+	}
+	if u.vals == nil {
+		u.vals = q.vals
 	}
 	u.failures, u.err = 0, ""
 	b, regular := e.boundary(q)

@@ -12,7 +12,7 @@ import (
 )
 
 // The harness fixture (ts/harness/src/fixture.ts) is the schema under test.
-func fixtureCatalog(t *testing.T) *catalog.Catalog {
+func fixtureCatalog(t testing.TB) *catalog.Catalog {
 	t.Helper()
 	p := testdb.Pool(t)
 	c, err := catalog.Load(context.Background(), p)
@@ -254,6 +254,35 @@ func TestRefCols(t *testing.T) {
 	for table, want := range map[string]string{"task": "id,project_id", "project": "id,org_id", "member": "id,org_id,user_id"} {
 		if got := strings.Join(names(table), ","); got != want {
 			t.Errorf("%s: %s, want %s", table, got, want)
+		}
+	}
+}
+
+// An operand's cast is evaluated on the row only when it is the compared
+// column's own type: a modifier changes the value, another type changes the
+// comparison, and char(n) compares ignoring the padding the WAL carries.
+func TestOperandCasts(t *testing.T) {
+	c := fixtureCatalog(t)
+	for _, tc := range []struct {
+		where string
+		fast  bool
+	}{
+		{"i8 = $v", true},
+		{"i8 = $v::int8", true},
+		{"i8 = $v::bigint", true},
+		{"i8 = $v::pg_catalog.int8", true},
+		{"i8 = $v::numeric", false},
+		{"i4 = $v::int8", false},
+		{"owner = $v::text", true},
+		{"owner = $v::varchar", false},
+		{"note = $v::varchar(2)", false},
+		{"owner = 'x'::text", true},
+		{"code = $v", false},
+		{"id = $v::uuid[]", false},
+	} {
+		a := analyze(t, c, "SELECT * FROM kitchen_sink WHERE owner = $sub AND "+tc.where, "v")
+		if a.Fast != tc.fast {
+			t.Errorf("%s: fast=%v, want %v (slots %q)", tc.where, a.Fast, tc.fast, a.Slots)
 		}
 	}
 }

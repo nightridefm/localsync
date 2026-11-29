@@ -972,4 +972,107 @@ export const catalogue: Scenario[] = [
 			return `reported as failing, others live; fixed want served in ${ms}ms`
 		},
 	},
+	{
+		id: '23',
+		title: 'row-local filters agree with Postgres on every value form',
+		async run(ctx) {
+			const p = ctx.principal()
+			// Each rule compares a column with a client parameter written in a
+			// form Postgres accepts but that differs from its output text, so a
+			// live update decided on the WAL row must reach Postgres's verdict.
+			// One row per rule, so a wrong verdict on one cannot hide behind
+			// another rule's rows.
+			const id = randomUUID()
+			const cases: Array<[string, string, string, string]> = [
+				// char(n) ignores trailing spaces; the WAL sends the value padded.
+				['parity_code', 'code <> $v', 'ab', `code = 'zz'`],
+				['parity_n', 'i8 = $v', '1_000', 'i8 = 1000'],
+				['parity_day', 'd = $v', '2024-2-29', `d = '2024-02-29'`],
+				['parity_flag', 'b = $v', 'tru', 'b'],
+				[
+					'parity_id',
+					'id = $v',
+					`{${id
+						.replaceAll('-', '')
+						.toUpperCase()
+						.replace(/(.{8})(?=.)/g, '$1-')}}`,
+					`id = '${id}'`,
+				],
+				// The cast cuts the parameter to 'ab' before comparing.
+				['parity_cast', 'note = $v::varchar(2)', 'abc', `note = 'ab'`],
+			]
+			for (const [name, cond] of cases)
+				ctx.addRule({
+					name,
+					sql: `SELECT * FROM kitchen_sink WHERE owner = $sub AND ${cond}`,
+					params: ['v'],
+				})
+			await ctx.write(async (q) => {
+				const rows: Array<[string, string]> = [
+					[randomUUID(), `code = 'ab'`],
+					[randomUUID(), `code = 'zz'`],
+					[randomUUID(), 'i8 = 1000'],
+					[randomUUID(), `d = '2024-02-29'`],
+					[randomUUID(), 'b = true'],
+					[id, 'i4 = 1'],
+					[randomUUID(), `note = 'ab'`],
+					[randomUUID(), `note = 'abc'`],
+				]
+				for (const [rid, set] of rows) {
+					await q('INSERT INTO kitchen_sink (id, owner) VALUES ($1, $2)', [rid, p.sub])
+					await q(`UPDATE kitchen_sink SET ${set} WHERE id = $1`, [rid])
+				}
+			})
+			const wants = cases.map(([rule, , v]) => ({ rule, params: { v } }))
+			const c = await ctx.connect(p, wants)
+			await c.trackVisibility()
+			const step = async (name: string): Promise<number> => {
+				try {
+					return await ctx.converge(c)
+				} catch (err) {
+					throw err instanceof Fail ? new Fail(`${name}: ${err.message}`) : err
+				}
+			}
+			await step('initial')
+			// Touch every row without changing what any rule reads: each unit
+			// re-decides each row on the WAL values.
+			await ctx.write(`UPDATE kitchen_sink SET tsn = now() WHERE owner = $1`, [p.sub])
+			await step('touched')
+			// And move each row out of its rule and back.
+			await ctx.write(`UPDATE kitchen_sink SET owner = 'x' || owner WHERE owner = $1`, [p.sub])
+			await step('moved out')
+			await ctx.write(`UPDATE kitchen_sink SET owner = substr(owner, 2) WHERE owner = $1`, [
+				'x' + p.sub,
+			])
+			const ms = await step('moved back')
+			c.verifyNoLeaks()
+			return `${cases.length} value forms, ${ms}ms`
+		},
+	},
+	{
+		id: '24',
+		title: 'row leaves through its own column under a rule that also reads related tables',
+		async run(ctx) {
+			const p = ctx.principal()
+			// team_sink's own-table condition (b) narrows which changes need
+			// a query. kitchen_sink keeps DEFAULT identity, so an update
+			// carries no old row: whether the row was in before is unknown and
+			// must not count as "no".
+			const ids = [randomUUID(), randomUUID()]
+			await ctx.write(async (q) => {
+				await seedWorld(q, { orgs: 1, projects: 0, tasks: 0, comments: 0, memberOf: [[p.sub]] })
+				for (const id of ids)
+					await q('INSERT INTO kitchen_sink (id, owner, b) VALUES ($1, $2, true)', [id, p.sub])
+			})
+			const c = await ctx.connect(p, ['team_sink'])
+			await c.trackVisibility()
+			await ctx.converge(c)
+			await ctx.write('UPDATE kitchen_sink SET b = false WHERE id = $1', [ids[0]])
+			const out = await ctx.converge(c)
+			await ctx.write('UPDATE kitchen_sink SET b = true WHERE id = $1', [ids[0]])
+			const back = await ctx.converge(c)
+			c.verifyNoLeaks()
+			return `out ${out}ms, back ${back}ms`
+		},
+	},
 ]

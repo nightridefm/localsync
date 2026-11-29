@@ -19,7 +19,12 @@ export async function oracle(db: Db, catalog: Catalog, bounds: Bound[]): Promise
 	for (const b of bounds) {
 		const t = catalog.get(b.table)!
 		const cols = comparedColumns(catalog, b)
-		const sel = cols.map((c) => `q."${c}"::text AS "${c}"`).join(', ')
+		// The type's output text, which is what a SELECT returns and the WAL
+		// carries: a ::text cast differs for some types (char(n) drops its
+		// padding).
+		const sel = cols
+			.map((c) => `CASE WHEN q."${c}" IS NOT NULL THEN format('%s', q."${c}") END AS "${c}"`)
+			.join(', ')
 		const rows = await db.query(`SELECT ${sel} FROM (${b.sql}) q`, b.values)
 		let tr = out.get(b.table)
 		if (!tr) {

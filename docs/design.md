@@ -274,17 +274,45 @@ the rule is affected.
 A restriction is evaluated one of two ways, chosen per rule by analysis.
 They are speed-ups of one computation, not separate mechanisms:
 
-1. **On the row** (tier 1). The predicate is row-local over a whitelist of
-   operators whose Postgres semantics the engine reproduces exactly (ints,
-   numerics, uuids, bools, timestamps, `C`-collated text, `IS [NOT] NULL`,
-   `IS DISTINCT FROM`, `IN (list)`, `= ANY`, three-valued `AND/OR/NOT`).
-   Old and new row give "was in" and "is in" directly.
+1. **On the row** (tier 1). The predicate is row-local over a whitelist
+   whose Postgres semantics are byte equality of output text: `=`, `<>`,
+   `IN (list)` and `NOT IN` between a column and a parameter or constant,
+   or between two columns of one kind, on ints, uuids, bools, dates and
+   text with a deterministic collation (not `char(n)`, which the WAL sends
+   padded but compares unpadded); `IS [NOT] NULL`, `IS [NOT]
+   TRUE/FALSE/UNKNOWN`, bare boolean columns and three-valued
+   `AND/OR/NOT`. Old and new row give "was in" and "is in" directly.
+
+   The engine never parses a value. Each parameter or constant compared
+   with a column is a **slot**, `format('%s', $1::pg_catalog.int8)`: the
+   value cast to that column's type (as Postgres coerces it from context)
+   in the type's output text, the form the WAL carries. A unit's first
+   query evaluates its slots in the same transaction, and row-local
+   predicates compare against them bytewise, so `'1_000'`, `' 7 '`,
+   `'tru'` or `'2024-2-29'` mean what Postgres says. A cast on the operand
+   stays row-local only when it is to the column's own type without a
+   modifier: `$1::varchar(2)` cuts the value, and a cast to another type
+   compares in that type's semantics. Until a unit has its slots, narrowing
+   (below) is skipped and fast changes buffer.
+   `FuzzRowEvalParity` checks the evaluator against Postgres's verdict for
+   random values, predicates and spellings.
 2. **In Postgres** (tiers 2 and 3). The restricted query at a spliced
    snapshot, diffed against the unit's stored per-column hashes for the
    restricted rows. Tier 2 rules are monotone chains that maintained sets
    could serve from memory (section 14); tier 3 needs Postgres for good.
    Anything outside the tier 1 whitelist (other collations, `citext`,
    `LIKE`, jsonb operators) is a restricted query too, `pk = ANY(changed)`.
+
+**Narrowing.** A rule's row-local top-level conjuncts (its own table's,
+`OwnNarrow`, and each subquery level's) filter changes before they become
+restrictions: a change can only affect a unit if a conjunct holds on its
+old or its new row. Under `REPLICA IDENTITY DEFAULT` an update carries no
+old row (a key change or a delete, only the key), so whether the old row
+was in the unit is not in the change. It is in the unit: while a unit is
+settled (ready, nothing pending, no query out) its members are its state
+at the head, and the old row was in exactly when its key is a member. An
+unsettled unit takes the restriction. So one update queues one
+restricted query, not one per unit of the rule.
 
 **Column pruning.** Membership is a function of the columns a rule reads,
 so an update that changes none of them cannot change any unit's
@@ -816,6 +844,14 @@ and walsender kills. Every client's state is checked against the oracle
 at checkpoints and after quiesce. `parallel` runs many seeds at once, each
 with its own database and engine.
 
+**Model checking** (`tla/`). TLA+ models of the concurrent mechanisms,
+checked by TLC over every ordering of a small instance, each guard with a
+control that removes it and must fail. `tla/frontier` checks that frames
+are atomic and converge with fast and query units in one client, across
+snapshots that see a later commit before an earlier one (ProcArray
+order), restrictions routed while their query is out, and resolution
+gaps. What each model leaves out is in `tla/README.md`.
+
 **Differential checking.** `LOCALSYNC_VERIFY=1` re-evaluates every unit
 in full after each resolution and logs any difference from its
 incremental state: the fast paths checked against the definition.
@@ -857,11 +893,15 @@ units. After each, the engine must still answer `/health`.
 **Security checks.** `scripts/security.sh` runs govulncheck, staticcheck,
 gosec and `pnpm audit`, then every Go fuzzer briefly (`FUZZTIME`): the
 wire codec and patch decoder, restriction SQL (row values must parse back
-as exactly those string constants) and client parameters through the
-simple protocol against Postgres. The tools are pinned in `tools/go.mod`.
+as exactly those string constants), client parameters through the
+simple protocol against Postgres, and the row-local evaluator against
+Postgres's verdict (`FuzzRowEvalParity`: any column kind, predicate, row
+value and operand spelling, operands canonicalised as a unit does). The tools are pinned in `tools/go.mod`.
 
 **Benchmarks** (`docs/bench/`): initial load time and bytes, change
-latency, bytes per change, move-ins, fan-out and deflate. Reports from
+latency, bytes per change, move-ins, fan-out and deflate. Routing cost
+against the number of units of one rule is a Go benchmark
+(`BenchmarkRoute`, `docs/bench/routing.md`). Reports from
 before localdb dropped Electric include its numbers.
 
 ## 14. Not built yet
@@ -871,6 +911,7 @@ measurement asks for it.
 
 | Idea | Buys | Build when |
 | --- | --- | --- |
+| units indexed by parameter value (`col = $param` conjuncts; units holding an old key found by membership) | routing constant in units per rule | units per rule reach the thousands: the scan is about 40 ns per unit per changed row (`docs/bench/routing.md`) |
 | maintained sets (tier 2 in memory) | inserts and link changes without restricted queries; move-ins still need a query for row content | inserts or grants dominate latency (today at parity with or ahead of Electric) |
 | batched restricted queries (`LATERAL` over the units' parameters) | one query instead of one per unit when analysis cannot narrow the units | many units of one rule are affected per write |
 | bucketed checksums | resync sends only differing buckets | whole-unit `RESET`s are common after restarts |

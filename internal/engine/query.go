@@ -30,8 +30,12 @@ type query struct {
 	use    queryUse
 	restr  []restriction
 	maxLSN uint64 // largest LSN among restrictions included
+	// canon: also evaluate the unit's operands (Analysis.Slots) in the
+	// query's transaction; set by the loop when the unit has none yet.
+	canon bool
 
 	// results
+	vals []string
 	snap snapshot
 	lsnS uint64
 	res  []resultRow
@@ -171,6 +175,19 @@ func (q *query) run(ctx context.Context, pool *pgxpool.Pool, snapID string) {
 			}
 		}
 		args := append([]any{pgx.QueryExecModeSimpleProtocol}, paramArgs(q.u.params)...)
+		if q.canon {
+			// The parameters reach Postgres exactly as in the rule's own
+			// query, so a value it rejects fails here as it would there.
+			vals := make([]string, len(q.u.a.Slots))
+			dst := make([]any, len(vals))
+			for i := range vals {
+				dst[i] = &vals[i]
+			}
+			if err := tx.QueryRow(ctx, q.u.a.CanonSQL(), args...).Scan(dst...); err != nil {
+				return err
+			}
+			q.vals = vals
+		}
 		rows, err := tx.Query(ctx, q.sql(), args...)
 		if err != nil {
 			return err

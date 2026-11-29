@@ -274,6 +274,7 @@ ts/transport/    @nightride/localsync: the client and localdb transport
 ts/harness/      capability harness, benchmarks, hostile suite, gateway checks
 ts/browser/      headless Chrome smoke and collab soak
 sim/             smash simulation
+tla/             TLA+ models, checked with TLC
 docs/            design, capability matrix, benchmarks
 ```
 
@@ -293,6 +294,8 @@ pnpm sim parallel --jobs 5 --seeds 100-119 --faults
 pnpm browser smoke
 pnpm browser collab [--seconds 60]
 scripts/security.sh          # FUZZTIME=20s, SKIP_FUZZ=1
+go test ./internal/engine -run '^$' -bench Route -benchmem   # routing vs units per rule
+tla/run.sh frontier          # TLA+ model check (Docker)
 ```
 
 The harness, `smash` and the browser runs share the compose `localsync`

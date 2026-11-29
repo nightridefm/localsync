@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
@@ -31,6 +32,12 @@ type Analysis struct {
 	// the WAL row itself (Pred nil means TRUE).
 	Fast bool
 	Pred Expr
+	// Slots are the operands row-local predicates compare with, each as a
+	// SQL expression giving Postgres's output text for a parameter or
+	// constant as the compared column's type. A unit has Postgres evaluate
+	// them once (CanonSQL), so the engine never parses a value itself and
+	// cannot disagree with Postgres about one.
+	Slots []string
 	// OwnNarrow are top-level AND conjuncts of the rule's own table that
 	// the engine can evaluate: a change for which one is not TRUE on either
 	// the old or the new row cannot affect the unit.
@@ -57,6 +64,7 @@ type Analysis struct {
 	Split *Split
 
 	pgVersion int32
+	sl        slots
 }
 
 // Hop is one table above a changed level: `Table.Col IN (SELECT <child's
@@ -94,7 +102,7 @@ func reject(format string, args ...any) error {
 // Analyze parses and analyses one rule against the catalog.
 func Analyze(rule Rule, cat *catalog.Catalog) (*Analysis, error) {
 	sql, names := Positional(rule.SQL)
-	a := &Analysis{Rule: rule, SQL: sql, Params: names}
+	a := &Analysis{Rule: rule, SQL: sql, Params: names, sl: slots{params: len(names)}}
 	for _, n := range names {
 		if n != "sub" && !slices.Contains(rule.ClientParams, n) {
 			return nil, reject("parameter $%s is neither $sub nor a declared client parameter", n)
@@ -167,14 +175,14 @@ func Analyze(rule Rule, cat *catalog.Catalog) (*Analysis, error) {
 	if sel.WhereClause == nil {
 		a.Fast = true
 	} else if !a.AllFull {
-		if e, ok := compile(sel.WhereClause, scope, names); ok {
+		if e, ok := compile(sel.WhereClause, scope, &a.sl); ok {
 			a.Fast, a.Pred = true, e
 		} else {
 			for _, c := range conjuncts(sel.WhereClause) {
 				if hasSubLink(c) {
 					continue
 				}
-				if e, ok := compile(c, scope, names); ok {
+				if e, ok := compile(c, scope, &a.sl); ok {
 					a.OwnNarrow = append(a.OwnNarrow, e)
 				}
 			}
@@ -186,6 +194,7 @@ func Analyze(rule Rule, cat *catalog.Catalog) (*Analysis, error) {
 			a.Occurrences = append(a.Occurrences, Occurrence{Table: d, Full: true})
 		}
 	}
+	a.Slots = a.sl.exprs
 	a.tier()
 	a.split(sel, scope)
 	// Access last, so a malformed rule reports what is wrong with it.
@@ -396,7 +405,7 @@ func (a *Analysis) level(where *pg.Node, scope level, valueCol string, up Hop, h
 		if hasSubLink(c) {
 			continue
 		}
-		if e, ok := compile(c, scope, a.Params); ok {
+		if e, ok := compile(c, scope, &a.sl); ok {
 			local = append(local, e)
 		} else if referencesOutside(c, scope) {
 			a.opaque(c, "correlated predicate inside a subquery")
@@ -424,7 +433,7 @@ func (a *Analysis) gate(where *pg.Node, scope level, cat *catalog.Catalog) {
 			a.opaque(c, "subquery inside a gate")
 			continue
 		}
-		if e, ok := compile(c, scope, a.Params); ok {
+		if e, ok := compile(c, scope, &a.sl); ok {
 			local = append(local, e)
 		}
 	}
@@ -748,13 +757,13 @@ func aliasOf(rv *pg.RangeVar) string {
 
 // compile turns a predicate over one table into an Expr, or reports false
 // if any part is outside what the engine evaluates exactly.
-func compile(n *pg.Node, scope level, params []string) (Expr, bool) {
+func compile(n *pg.Node, scope level, sl *slots) (Expr, bool) {
 	switch {
 	case n.GetBoolExpr() != nil:
 		b := n.GetBoolExpr()
 		var xs []Expr
 		for _, x := range b.Args {
-			e, ok := compile(x, scope, params)
+			e, ok := compile(x, scope, sl)
 			if !ok {
 				return nil, false
 			}
@@ -777,7 +786,7 @@ func compile(n *pg.Node, scope level, params []string) (Expr, bool) {
 		return nullTest{col: col, isNull: nt.Nulltesttype == pg.NullTestType_IS_NULL}, true
 	case n.GetBooleanTest() != nil:
 		bt := n.GetBooleanTest()
-		x, ok := compile(bt.Arg, scope, params)
+		x, ok := compile(bt.Arg, scope, sl)
 		if !ok {
 			return nil, false
 		}
@@ -810,12 +819,12 @@ func compile(n *pg.Node, scope level, params []string) (Expr, bool) {
 			return constExpr(False), true
 		}
 	case n.GetAExpr() != nil:
-		return compileAExpr(n.GetAExpr(), scope, params)
+		return compileAExpr(n.GetAExpr(), scope, sl)
 	}
 	return nil, false
 }
 
-func compileAExpr(e *pg.A_Expr, scope level, params []string) (Expr, bool) {
+func compileAExpr(e *pg.A_Expr, scope level, sl *slots) (Expr, bool) {
 	op := operName(e.Name)
 	switch e.Kind {
 	case pg.A_Expr_Kind_AEXPR_OP:
@@ -841,11 +850,11 @@ func compileAExpr(e *pg.A_Expr, scope level, params []string) (Expr, bool) {
 			if !c.Comparable && c.Kind != catalog.Bool {
 				return nil, false
 			}
-			o, ok := operandOf(other, c.Kind, params)
+			o, ok := operandOf(other, c, sl)
 			if !ok {
 				return nil, false
 			}
-			return cmpExpr{col: col, kind: c.Kind, eq: eq, rhs: o}, true
+			return cmpExpr{col: col, eq: eq, rhs: o}, true
 		}
 	case pg.A_Expr_Kind_AEXPR_IN:
 		col, ok := scopeColumn(e.Lexpr, scope)
@@ -862,13 +871,13 @@ func compileAExpr(e *pg.A_Expr, scope level, params []string) (Expr, bool) {
 		}
 		var items []operand
 		for _, it := range list.Items {
-			o, ok := operandOf(it, c.Kind, params)
+			o, ok := operandOf(it, c, sl)
 			if !ok {
 				return nil, false
 			}
 			items = append(items, o)
 		}
-		return inExpr{col: col, kind: c.Kind, items: items, neg: op == "<>"}, true
+		return inExpr{col: col, items: items, neg: op == "<>"}, true
 	}
 	return nil, false
 }
@@ -888,36 +897,89 @@ func scopeColumn(n *pg.Node, scope level) (int, bool) {
 	return i, i >= 0
 }
 
-func operandOf(n *pg.Node, kind catalog.Kind, params []string) (operand, bool) {
+// CanonSQL evaluates Slots for a unit's parameters. It names every
+// parameter, since pgx's simple protocol refuses arguments the SQL does
+// not use; an unused one is just a text value.
+func (a *Analysis) CanonSQL() string {
+	from := make([]string, len(a.Params))
+	for i := range a.Params {
+		from[i] = "$" + strconv.Itoa(i+1)
+	}
+	sql := "SELECT " + strings.Join(a.Slots, ", ")
+	if len(from) > 0 {
+		sql += " FROM (SELECT " + strings.Join(from, ", ") + ") p"
+	}
+	return sql
+}
+
+// slots collects a rule's operands (Analysis.Slots).
+type slots struct {
+	params int
+	exprs  []string
+}
+
+func (s *slots) add(expr string) operand {
+	if i := slices.Index(s.exprs, expr); i >= 0 {
+		return operand(i)
+	}
+	s.exprs = append(s.exprs, expr)
+	return operand(len(s.exprs) - 1)
+}
+
+// operandOf takes a parameter or constant compared with col. Postgres
+// coerces it to col's type from context, so its slot casts it to exactly
+// that type and takes the type's output text, the form the WAL carries.
+// An explicit cast is accepted only to that same type: one with a type
+// modifier (varchar(2) cuts the value) or to another type (compared in
+// that type's semantics) leaves the predicate to Postgres.
+func operandOf(n *pg.Node, col catalog.Column, sl *slots) (operand, bool) {
 	if tc := n.GetTypeCast(); tc != nil {
+		if !castIsType(tc.TypeName, col.Type) {
+			return 0, false
+		}
 		n = tc.Arg
 	}
-	if p := n.GetParamRef(); p != nil {
-		if int(p.Number) < 1 || int(p.Number) > len(params) {
-			return operand{}, false
+	var lit string
+	switch c := n.GetAConst(); {
+	case n.GetParamRef() != nil:
+		p := int(n.GetParamRef().Number)
+		if p < 1 || p > sl.params {
+			return 0, false
 		}
-		return operand{param: int(p.Number) - 1}, true
-	}
-	c := n.GetAConst()
-	if c == nil || c.Isnull {
-		return operand{}, false
-	}
-	var raw string
-	switch {
+		lit = "$" + strconv.Itoa(p)
+	case c == nil || c.Isnull:
+		return 0, false
 	case c.GetSval() != nil:
-		raw = c.GetSval().Sval
+		lit = Literal(c.GetSval().Sval)
 	case c.GetIval() != nil:
-		raw = fmt.Sprint(c.GetIval().Ival)
+		lit = strconv.Itoa(int(c.GetIval().Ival))
 	case c.GetBoolval() != nil:
-		raw = fmt.Sprint(c.GetBoolval().Boolval)
+		lit = strconv.FormatBool(c.GetBoolval().Boolval)
 	default:
-		return operand{}, false
+		return 0, false
 	}
-	v, ok := Canonical(kind, raw)
-	if !ok {
-		return operand{}, false
+	return sl.add("format('%s', " + lit + "::pg_catalog." + Ident(col.Type) + ")"), true
+}
+
+// castIsType reports whether a cast's target is the type named typname,
+// with no modifier and no array bounds.
+func castIsType(t *pg.TypeName, typname string) bool {
+	if t == nil || len(t.Typmods) > 0 || len(t.ArrayBounds) > 0 || t.Setof || t.PctType {
+		return false
 	}
-	return operand{param: -1, value: v}, true
+	var names []string
+	for _, n := range t.Names {
+		if s := n.GetString_(); s != nil {
+			names = append(names, s.Sval)
+		}
+	}
+	switch len(names) {
+	case 1:
+		return names[0] == typname
+	case 2:
+		return names[0] == "pg_catalog" && names[1] == typname
+	}
+	return false
 }
 
 // Access says who may want the rule: "public", the claims a token

@@ -13,7 +13,7 @@ import type { Adapter } from '@nightride/localsync-harness/adapter.ts'
 import { introspect } from '@nightride/localsync-harness/catalog.ts'
 import { ensureFixture, resetData, seedWorld } from '@nightride/localsync-harness/fixture.ts'
 import { buildEngine, LocalsyncAdapter } from '@nightride/localsync-harness/localsync.ts'
-import { Db } from '@nightride/localsync-harness/pg.ts'
+import { Db, type Query } from '@nightride/localsync-harness/pg.ts'
 import { type Conn, Ctx, Fail } from '@nightride/localsync-harness/scenario.ts'
 
 const { values } = parseArgs({
@@ -55,7 +55,14 @@ if (await ensureFixture(db)) await adapter.schemaReset(db)
 await resetData(db)
 const ctx = new Ctx(db, adapter, await introspect(db))
 
-type Sim = { conn: Conn; torn: number; commits: number; online: boolean; project: string | null }
+type Sim = {
+	conn: Conn
+	torn: number
+	commits: number
+	online: boolean
+	project: string | null
+	sink: Record<string, string>
+}
 const principals = Array.from({ length: nClients }, (_, i) => ctx.principal(`p${i}`))
 let world!: Awaited<ReturnType<typeof seedWorld>>
 await ctx.write(async (q) => {
@@ -75,6 +82,35 @@ for (const [i, p] of world.projects.entries()) projectOrg.set(p, world.orgs[Math
 const pairs: Array<{ task: string; comment: string }> = []
 for (const [p, org] of projectOrg) note(`project ${short(p)} in org ${short(org)}`)
 
+// kitchen_sink rows: a table with DEFAULT identity (updates carry no old
+// row), char(n) and integer columns that rules compare with parameters.
+const LEVELS = 4
+const CODES = ['ab', 'zz', null]
+const sinkRows: string[] = []
+async function sinkRow(q: Query, owner: string) {
+	const id = randomUUID()
+	await q('INSERT INTO kitchen_sink (id, owner, b, i4, code) VALUES ($1, $2, $3, $4, $5)', [
+		id,
+		owner,
+		chance(0.5),
+		Math.floor(rand() * LEVELS),
+		pick(CODES),
+	])
+	sinkRows.push(id)
+}
+await ctx.write(async (q) => {
+	for (const p of principals) for (let k = 0; k < 4; k++) await sinkRow(q, p.sub)
+})
+
+// Parameters in spellings Postgres reads as the same value: the engine must
+// reach Postgres's verdict on each live row.
+function sinkParams(): Record<string, string> {
+	const n = Math.floor(rand() * LEVELS)
+	const level = pick([`${n}`, ` ${n} `, `+${n}`, `0${n}`, `0_${n}`])
+	const code = pick(['ab', 'ab ', 'ab  ', 'zz', 'zz '])
+	return { level, code }
+}
+
 function wantsFor(i: number, project: string | null) {
 	const base: Array<string | { rule: string; params: Record<string, string> }> = [
 		'projects',
@@ -89,16 +125,21 @@ function wantsFor(i: number, project: string | null) {
 		base.push({ rule: 'shared_tasks', params: { project } })
 		base.push({ rule: 'shared_comments', params: { project } })
 	}
+	const sink = sinks[i]!
+	base.push('team_sink')
+	base.push({ rule: 'sink_level', params: { level: sink.level! } })
+	base.push({ rule: 'sink_code', params: { code: sink.code! } })
 	return i % 2 === 0 ? base : base.filter((w) => w !== 'members')
 }
+const sinks = principals.map(() => sinkParams())
 
 const sims: Sim[] = []
 for (const [i, p] of principals.entries()) {
 	const project = i % 3 === 0 ? pick(world.projects) : null
 	const conn = await ctx.connect(p, wantsFor(i, project))
 	await conn.trackVisibility()
-	const sim: Sim = { conn, torn: 0, commits: 0, online: true, project }
-	note(`p${i} project ${project ? short(project) : '-'}`)
+	const sim: Sim = { conn, torn: 0, commits: 0, online: true, project, sink: sinks[i]! }
+	note(`p${i} project ${project ? short(project) : '-'} sink ${JSON.stringify(sinks[i])}`)
 	conn.client.onCommit(() => {
 		sim.commits++
 		const r = conn.client.replica.db
@@ -242,10 +283,42 @@ const ops: Array<[number, string, () => Promise<void>]> = [
 			const s = sims[i]!
 			if (!s.online) return
 			s.project = chance(0.2) ? null : pick(world.projects)
-			note(`  p${i} project ${s.project ? short(s.project) : '-'}`)
+			if (chance(0.5)) sinks[i] = s.sink = sinkParams()
+			note(`  p${i} project ${s.project ? short(s.project) : '-'} sink ${JSON.stringify(s.sink)}`)
 			await s.conn.want(
 				wantsFor(i, s.project).map((w) => (typeof w === 'string' ? { rule: w } : w))
 			)
+		},
+	],
+	[
+		12,
+		'sink write',
+		async () => {
+			const id = pick(sinkRows)
+			const r = rand()
+			if (r < 0.15) {
+				const p = pick(principals)
+				await ctx.write((q) => sinkRow(q, p.sub))
+				note(`  sink new for p${principals.indexOf(p)}`)
+			} else if (r < 0.25) {
+				const p = pick(principals)
+				await ctx.write('UPDATE kitchen_sink SET owner = $2 WHERE id = $1', [id, p.sub])
+				note(`  sink ${short(id)} to p${principals.indexOf(p)}`)
+			} else if (r < 0.3) {
+				await ctx.write('DELETE FROM kitchen_sink WHERE id = $1', [id])
+				sinkRows.splice(sinkRows.indexOf(id), 1)
+				note(`  sink ${short(id)} deleted`)
+			} else {
+				// One or several of the columns the rules read, or none.
+				const set = [
+					chance(0.4) ? 'b = NOT coalesce(b, false)' : null,
+					chance(0.4) ? `i4 = ${Math.floor(rand() * LEVELS)}` : null,
+					chance(0.4) ? `code = ${pick(["'ab'", "'zz'", 'NULL'])}` : null,
+				].filter(Boolean)
+				set.push('tsn = now()')
+				await ctx.write(`UPDATE kitchen_sink SET ${set.join(', ')} WHERE id = $1`, [id])
+				note(`  sink ${short(id)} ${set.join(', ')}`)
+			}
 		},
 	],
 	[

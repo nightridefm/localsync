@@ -43,7 +43,7 @@ func probe(ctx context.Context, pool *pgxpool.Pool, a *rules.Analysis) error {
 	u.proj = newProjection(a.Table, a.Columns)
 	u.qproj = queryProjection(u.proj)
 	for _, q := range []*query{
-		{u: u, full: true, use: forProbe},
+		{u: u, full: true, use: forProbe, canon: true},
 		{u: u, use: forProbe, restr: []restriction{{sql: "false"}}},
 	} {
 		q.run(ctx, pool, "")

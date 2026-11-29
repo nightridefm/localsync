@@ -162,7 +162,9 @@ func Load(ctx context.Context, q Querier) (*Catalog, error) {
 		if k == Array {
 			col.Elem = kindOf(elem, elemCat)
 		}
-		col.Comparable = deterministic && (k == Text || k == Int || k == Bool || k == UUID || k == Date)
+		// char(n) is sent padded but compares ignoring trailing spaces, so
+		// its bytes do not decide equality.
+		col.Comparable = deterministic && typ != "bpchar" && (k == Text || k == Int || k == Bool || k == UUID || k == Date)
 		t.index[col.Name] = len(t.Columns)
 		t.Columns = append(t.Columns, col)
 		if pos > 0 {

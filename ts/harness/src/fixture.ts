@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import type { Db, Query } from './pg.ts'
 import type { Rule } from './rules.ts'
 
-export const FIXTURE_VERSION = '3'
+export const FIXTURE_VERSION = '4'
 
 export const FIXTURE_TABLES = [
 	'org',
@@ -35,7 +35,7 @@ CREATE TABLE kitchen_sink (
 	id uuid PRIMARY KEY, owner text NOT NULL,
 	i2 smallint, i4 int, i8 bigint, f8 float8, num numeric(16,4), b bool,
 	ts timestamptz, tsn timestamp, d date, j jsonb, arr text[], iarr int[],
-	big text, note text
+	big text, note text, code char(4)
 );
 -- Read-your-writes convention (docs/design.md section 12): the app records the
 -- last mutation it applied for a client inside the same transaction.
@@ -60,6 +60,18 @@ export const RULES: Record<string, Rule> = Object.fromEntries(
 			['project_tags', `SELECT * FROM project_tag WHERE project_id IN (${visibleProjects})`],
 			['tags', 'SELECT * FROM tag', undefined, { public: true }],
 			['sink', 'SELECT * FROM kitchen_sink WHERE owner = $sub'],
+			// kitchen_sink keeps DEFAULT identity (no rule reads it in a
+			// subquery): updates carry no old row. An own-column condition
+			// beside a subquery narrows changes without knowing the old row.
+			[
+				'team_sink',
+				`SELECT * FROM kitchen_sink WHERE b AND owner IN (SELECT m.user_id FROM member m WHERE m.org_id IN (SELECT org_id FROM member WHERE user_id = $sub))`,
+			],
+			// Row-local with a client parameter Postgres may read in another
+			// spelling ('+3', ' 3 ', '0_3').
+			['sink_level', 'SELECT * FROM kitchen_sink WHERE owner = $sub AND i4 = $level', ['level']],
+			// char(n): equal ignoring the padding the WAL carries.
+			['sink_code', 'SELECT * FROM kitchen_sink WHERE owner = $sub AND code = $code', ['code']],
 			['mutations', 'SELECT * FROM client_mutation WHERE client_id = $sub'],
 			[
 				'project_tasks',
