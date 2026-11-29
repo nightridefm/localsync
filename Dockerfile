@@ -3,7 +3,7 @@
 #   docker build -t localsync-engine .
 #   docker run -e LOCALSYNC_JWT_SECRET=... -v ./rules.yaml:/rules.yaml \
 #     localsync-engine serve --pg postgresql://... --rules /rules.yaml
-FROM golang:1.26 AS build
+FROM golang:1.27 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

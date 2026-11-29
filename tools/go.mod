@@ -5,7 +5,7 @@ module github.com/nightridefm/localsync/tools
 
 go 1.26.0
 
-toolchain go1.26.10
+toolchain go1.27.4
 
 tool (
 	github.com/securego/gosec/v2/cmd/gosec
