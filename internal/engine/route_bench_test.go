@@ -150,6 +150,7 @@ func routeEngine(b *testing.B, cat *catalog.Catalog, a *rules.Analysis, n int) (
 		u.qproj = queryProjection(u.proj)
 		e.units[u.key] = u
 		e.byRule[a][u] = struct{}{}
+		e.indexAdd(u)
 	}
 	return e, keys
 }

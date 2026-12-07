@@ -37,7 +37,27 @@ type restriction struct {
 	full bool
 	sql  string
 	pks  []string // encoded PK keys of rows the SQL selects by PK
+	// through: a full restriction that stands for every change from lsn
+	// to here (addRestriction, spill); zero for a single change.
+	through uint64
 }
+
+// end is the last LSN the restriction stands for.
+func (r restriction) end() uint64 {
+	return max(r.lsn, r.through)
+}
+
+const (
+	// maxPending bounds the restrictions a unit keeps while it waits for
+	// a query. A unit that cannot be evaluated on the row yet (it is
+	// being created, or its query is out) gets one for every row written
+	// to its table, and a principal can have thousands of those at once.
+	// Past this many the query is the whole unit anyway (pendingQuery).
+	maxPending = 64
+	// maxBuffered bounds the changes a fast unit keeps to replay, for the
+	// same reason; past it the unit is queried whole instead (spill).
+	maxBuffered = 256
+)
 
 // change is one row change as routed: new may have columns whose value was
 // not sent (unchanged TOAST without a FULL old row), marked in unknown.
@@ -119,6 +139,9 @@ type Unit struct {
 	histBytes int     // encoded bytes held in hist
 	cur       []opRec // ops of the transaction being routed
 
+	// by is the principal whose want created the unit: whose share of a
+	// round its queries count toward (pickRound).
+	by        string
 	holds     int
 	idleSince time.Time // when holds dropped to 0
 	waiters   []*Hold   // holds waiting for a snapshot of this unit
@@ -336,6 +359,10 @@ func (u *Unit) valid(x uint64) uint64 {
 // fetch asks for the row(s) of c by primary key: the change could not be
 // applied from what the WAL sent.
 func (u *Unit) fetch(c change) {
+	if len(u.pending) >= maxPending {
+		u.addRestriction(restriction{lsn: c.lsn, full: true})
+		return
+	}
 	u.addRestriction(u.pkRestriction(c))
 }
 
@@ -404,6 +431,13 @@ func (u *Unit) evaluable() bool {
 func (u *Unit) ownChange(c change) {
 	if u.a.Fast {
 		if u.state != ready || len(u.pending) > 0 {
+			if u.wholeAt(c.lsn) {
+				return
+			}
+			if len(u.buffered) >= maxBuffered {
+				u.spill(c.lsn)
+				return
+			}
 			u.buffered = append(u.buffered, c)
 			return
 		}
@@ -416,6 +450,10 @@ func (u *Unit) ownChange(c change) {
 				return
 			}
 		}
+	}
+	if len(u.pending) >= maxPending {
+		u.addRestriction(restriction{lsn: c.lsn, full: true})
+		return
 	}
 	u.addRestriction(u.pkRestriction(c))
 }
@@ -497,11 +535,53 @@ func (u *Unit) depChange(lsn uint64, o *rules.Occurrence, t *catalog.Table, old,
 func (u *Unit) addRestriction(r restriction) {
 	if n := len(u.pending); n > 0 {
 		last := &u.pending[n-1]
-		if last.lsn == r.lsn && (last.full || (r.sql == last.sql && !r.full)) {
+		if last.end() == r.lsn && (last.full || (r.sql == last.sql && !r.full)) {
+			return
+		}
+		if n >= maxPending {
+			// The last one stands for the rest: the whole unit, from its
+			// own change to this one.
+			*last = restriction{lsn: last.lsn, through: r.lsn, full: true}
 			return
 		}
 	}
 	u.pending = append(u.pending, r)
+}
+
+// wholeAt: the unit is already to be queried whole for the transaction at
+// lsn, so nothing more of that transaction changes what it does.
+func (u *Unit) wholeAt(lsn uint64) bool {
+	n := len(u.pending)
+	return n > 0 && u.pending[n-1].full && u.pending[n-1].end() == lsn
+}
+
+// resolved drops the restrictions a result at b covers.
+func (u *Unit) resolved(b uint64) {
+	i := 0
+	for i < len(u.pending) && u.pending[i].end() <= b {
+		i++
+	}
+	u.pending = u.pending[i:]
+	if len(u.pending) > 0 && u.pending[0].lsn <= b {
+		// One that stands for changes on both sides of b (only a whole
+		// result gets here with one: resolve): those up to b are in.
+		u.pending[0].lsn = b + 1
+	}
+}
+
+// spill gives up the buffered changes, with the one at lsn that did not
+// fit: the unit is queried whole after them instead of replaying them.
+func (u *Unit) spill(lsn uint64) {
+	from := u.buffered[0].lsn
+	u.buffered = nil
+	if n := len(u.pending); n > 0 {
+		// Buffered since something was pending: at or after the first
+		// pending LSN, which is what says how far the unit is known.
+		last := &u.pending[n-1]
+		*last = restriction{lsn: last.lsn, through: lsn, full: true}
+		return
+	}
+	u.pending = append(u.pending, restriction{lsn: from, through: lsn, full: true})
 }
 
 // truncate handles TRUNCATE of the rule's own table.

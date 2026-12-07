@@ -1,6 +1,6 @@
 {
 	"name": "@nightride/localsync",
-	"version": "0.2.1",
+	"version": "0.2.2",
 	"description": "localdb SyncTransport for the localsync engine",
 	"license": "MIT",
 	"repository": {

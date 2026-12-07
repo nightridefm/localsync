@@ -535,7 +535,7 @@ func (e *Engine) holdUnit(a *rules.Analysis, sub string, params map[string]strin
 	key, vals := unitKey(a, sub, params)
 	u := e.units[key]
 	if u == nil {
-		u = e.createUnit(a, vals, key)
+		u = e.createUnit(a, vals, key, sub)
 	}
 	u.holds++
 	u.idleSince = time.Time{}

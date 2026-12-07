@@ -269,6 +269,15 @@ Which units are affected comes from the same substitution: a change to
 bound to `$sub = U`. When analysis cannot narrow the units, every unit of
 the rule is affected.
 
+A unit keeps its restrictions until a query resolves them, and keeps at
+most 64: a query over more is the whole unit anyway, so past that the
+last one becomes `TRUE` and stands for every later change (it records
+the LSNs it covers from and through, which is all a result needs to know
+whether it resolves it). A fast unit keeps at most 256 changes to replay
+and is then queried whole likewise. Without the bound, a unit that
+cannot narrow yet (it is being created) holds a restriction for every
+row written to its table, and one principal can have thousands of those.
+
 ### 4.2 Evaluation strategies
 
 A restriction is evaluated one of two ways, chosen per rule by analysis.
@@ -313,6 +322,23 @@ settled (ready, nothing pending, no query out) its members are its state
 at the head, and the old row was in exactly when its key is a member. An
 unsettled unit takes the restriction. So one update queues one
 restricted query, not one per unit of the rule.
+
+**Routing index.** Narrowing still visits every unit of the rule with
+every changed row. When one of the conjuncts is `col = $param`, the
+engine keeps the rule's units by their value for that parameter and
+looks up the old row's `col` and the new row's instead: every other unit
+would find the conjunct not TRUE on both rows and do nothing. Units whose
+operands are not known yet (their first query is out) are visited by
+every row. The lookup needs both values, so a change without its old row
+(an update or delete under `REPLICA IDENTITY DEFAULT`) or with an unsent
+value the rule reads still visits every unit: what tells a unit apart
+then is its own state, not the row. In a transaction of 32 changes or
+more, the units visited by every row are kept in a list that drops a unit
+once it is to be queried whole for that transaction, so units that
+cannot narrow cost 64 rows each, not every row. The index is a cache
+over the scan (`LOCALSYNC_ROUTE_INDEX=0`; `LOCALSYNC_VERIFY=1` rechecks
+where every unit is held), and `TestRouteIndexMatchesScan` routes random
+transactions both ways and compares every unit.
 
 **Column pruning.** Membership is a function of the columns a rule reads,
 so an update that changes none of them cannot change any unit's
@@ -393,7 +419,20 @@ the load on Postgres.
   whose units keep resolving at different `B`s. All queries scheduled
   together run in one round: a leader transaction exports its snapshot
   (`pg_export_snapshot()`) and workers import it, so units resolved in the
-  same round share `B` and their gaps end together.
+  same round share `B` and their gaps end together. Everything waits for
+  a round to end (its results, and the next round with what was asked
+  meanwhile), so a round starts queries for one second only, and the rest
+  wait for the next. It starts them in turns between the principals whose
+  wants created the units, those with the least queued first: a principal
+  with thousands of queries queued spreads its own units over rounds, and
+  a client asking for a few still has them resolved together, in the next
+  round. For the same reason a query waits one second at most for a table
+  lock (`lock_timeout`, set in its own first statement): behind a
+  migration's lock it fails and is retried with the usual backoff, and its
+  wants are reported failing meanwhile, instead of holding every other
+  unit's round for as long as the lock lasts. How long a query may run is
+  the operator's to bound, with `statement_timeout` on the engine's role:
+  a round still lasts as long as its slowest query.
 - **Frames.** A client's frontier is the valid `min(known(u))` over its
   units. The engine sends a frame when the frontier advances, covering
   everything up to it. Ops for transactions the client skips over are
@@ -554,6 +593,7 @@ measurement and as safety valves:
 | `LOCALSYNC_SPLIT=0` | no split: gates are evaluated as subqueries of one unit per principal |
 | `LOCALSYNC_SNAP_CACHE=0` | every join runs a snapshot query |
 | `LOCALSYNC_EQUAL_SKIP=0` | units whose checksum matches on reconnect are resent anyway |
+| `LOCALSYNC_ROUTE_INDEX=0` | every changed row visits every unit of the rules on its table |
 | `LOCALSYNC_WS_COMPRESSION=0` | no permessage-deflate |
 | `LOCALSYNC_VERIFY=1` | (on) after every resolution, re-evaluate the unit in full and log any difference from its incremental state |
 | `LOCALSYNC_DEBUG=1` | (on) debug logging |
@@ -664,11 +704,25 @@ connection (hundreds of kB in Go), too much at thousands of sockets
     alternates between transports until one answers.
   - The mode that works is stored in `_lsync_state`, so the next app load
     on that database starts there. WebSockets are tried again after 10
-    minutes.
+    minutes; when that fails, the client goes back to the stored mode at
+    once, and reports nothing.
+  - A token that cannot be fetched, or does not come within 8 s, is not
+    a transport failure: the client stays on its transport and backs off.
 - **Liveness**: the engine sends `BEAT` on any connection idle for 15 s,
   because nginx's default `proxy_read_timeout` (60 s) closes idle proxied
   WebSockets. The client treats 45 s without any message, or 10 s without
   an answer to `WANT`, as a dead connection and reconnects.
+- **Reconnecting**: at once after a connection the engine ended on
+  purpose (a response that ran its course, a restart), and after 250 ms
+  when a working connection broke. A connection that never answered or
+  that failed (a refused token, a frame that did not apply, checksum
+  drift) is followed after a wait that doubles from 250 ms to 10 s for
+  each such connection in a row, until the client is caught up again. An
+  answer from the engine does not end the row: a client whose database
+  refuses the rows it is sent would otherwise reconnect, and fetch a
+  token, four times a second for ever.
+  A frame that did not apply ends its connection there, so no later
+  frame is applied past the gap.
 - **No WebTransport.** Its benefits are separate streams, connection
   migration and 0-RTT; localsync delivers one ordered stream per client
   by design, and a resume already costs about a millisecond. UDP is often
@@ -692,14 +746,15 @@ Status, as localdb's `SyncStatus`:
 
 | Status | When |
 | --- | --- |
-| `connecting` | connecting, and connected but not caught up yet |
+| `connecting` | connecting, and connected but not caught up yet (also after a new want list, until caught up on it) |
 | `live` | `SYNCED` applied (section 7); again whenever every want is served after a failure |
 | `error` | the connection closed: the actual reason (`token endpoint 401`, `no answer to WANT`, ...), the real retry delay, and the token endpoint's `httpStatus` when that is what failed |
 | `failed` | after `live`, some wants are not served: name, error and `permanent` (refused) per want; everything else is live |
 
 `error` is a blip the transport retries. `failed` with a permanent
 failure is a mismatch between client and rules (a deploy skew, a bug)
-that the app should show.
+that the app should show: the engine refused the want, or the local
+database cannot store it (section 10.2), which an app update cures.
 
 ### 10.2 Apply
 
@@ -712,8 +767,9 @@ CREATE INDEX _lsync_member_row ON _lsync_member (tbl, pk);
 -- One row per unit definition (rule, params, principal); checksum NULL:
 -- the next WANT does not claim the unit (new, dropped or drifted).
 CREATE TABLE _lsync_unit (id INTEGER PRIMARY KEY, def TEXT NOT NULL UNIQUE, checksum TEXT);
--- How rows of each synced table are keyed, to delete them by key.
-CREATE TABLE _lsync_table (tbl TEXT PRIMARY KEY, pk_cols TEXT NOT NULL);
+-- How rows of each synced table are keyed, to delete them by key, and
+-- the local columns the table had when its rows were stored.
+CREATE TABLE _lsync_table (tbl TEXT PRIMARY KEY, pk_cols TEXT NOT NULL, cols TEXT);
 ```
 
 - A frame (all parts) is one SQLite transaction, held open across parts
@@ -737,8 +793,32 @@ CREATE TABLE _lsync_table (tbl TEXT PRIMARY KEY, pk_cols TEXT NOT NULL);
   text, which a `REAL` column converts exactly.
 - Decoding is positional: one prepared statement per (table, columns),
   per-column decoders resolved once.
-- Local DDL stays app-owned: descriptor columns are mapped by name,
-  unknown ones skipped.
+- Local DDL stays app-owned, and an app is often a release behind or
+  ahead of the database. The client checks each unit of a `UNITS` message
+  against its local table:
+  - A descriptor column the table lacks is not stored (and logged once).
+    Hashes are over the wire bytes, so checksums still verify what was
+    sent, and a tab on older app code keeps syncing the columns it knows.
+  - When the table's columns are no longer the ones its rows were stored
+    with (`_lsync_table.cols`), its units give up their checksums and the
+    client sends `WANT` again, so the engine resends them whole. That is
+    the drift path, and it is what fills a column the app has added for
+    the rows already there: equal checksums would leave it empty for
+    good. Any change to the column list counts; a superset costs one
+    resend, a missed change stale rows.
+  - A unit the table cannot store at all is not held: no local table, a
+    `NOT NULL` column without a default that the rule does not send, or
+    an upsert SQLite will not compile (a missing key column, another
+    primary key; `EXPLAIN` of the statement asks). Its ops are skipped,
+    anything held of it is dropped, and the want is reported as refused
+    (`failed`, `permanent`, section 10.1) while the others sync. The
+    client leaves it out of its later `WANT`s: asked again, the engine
+    would send it whole again.
+  - Rows of a unit no longer wanted are deleted by key, unless the app
+    dropped their table or rebuilt it under another key; they went with
+    it.
+  - What only shows when rows are written (a `CHECK`, a trigger) fails
+    the frame, and the client backs off (section 9.1).
 
 ### 10.3 One change on screen
 
@@ -758,7 +838,9 @@ database file, so data that must render together belongs in one file.
 ## 11. Auth
 
 The app server mints a short-lived JWT, refreshed by sending `WANT` with
-a new token before expiry. Expired without refresh: frames stop, then
+a new token before expiry (a minute before, or a quarter of what is left
+of a shorter one; by the token's `iat` when the client's clock says it
+has expired already). Expired without refresh: frames stop, then
 the connection closes. Forged or expired tokens are rejected at the first
 `WANT`. Each `WANT` re-resolves units, so changed claims revoke or add
 units through the normal frame path. The engine is the only place
@@ -781,6 +863,8 @@ What an attacker can pin is bounded:
 | New units per principal, across connections (joining a unit that exists is free) | 4,000 at once, then 2,000 a minute | want refused, ask again later |
 | Parameter value | 4 KiB, no NUL | want refused |
 | Units no client holds (the resume cache) | 10,000 | oldest dropped early |
+| Restrictions a unit keeps while it waits for a query | 64 (fast units: 256 changes) | the unit is queried whole |
+| A query's wait for a table lock | 1 s | query fails, retried |
 | Bytes queued for one slow client | 64 MiB | connection closed |
 
 Client parameters reach Postgres through pgx's simple protocol and row
@@ -887,8 +971,25 @@ parameterised rule, injection-shaped principals with text primary keys,
 and stored values that reach restriction SQL through a text join.
 Raw-socket attacks: forged and malformed tokens, undeclared parameters,
 malformed, binary and oversized messages. Exhaustion: 500 connections
-that never authenticate, and one client churning through 40,000 new
-units. After each, the engine must still answer `/health`.
+that never authenticate, one client churning through 40,000 new units
+(with 4,950 of them then queued for a query, another client's first load
+of 20,000 rows takes 2.5 s), a 200,000-row write arriving while one
+client's 1,000 new units wait for their queries (served in under a
+second; engine memory grows by 50 to 150 MiB, and the scenario stops the
+engine at 1 GiB), a table locked for 8 s with a query waiting on it
+(another client's first load of another table takes 1 to 2 s), 96
+connections that stop reading while 96 MB of changes reach their unit
+(some 120 MiB, whatever their number), and one fetching a 20,000-row unit whole 1,500 times (what a
+client that cannot store its rows does by accident): no snapshot query,
+10 ms of engine CPU a fetch, and a change still reaches another client
+within 30 ms. What that leaves
+is egress, 2,800 bytes sent per byte asked, which the engine does not
+limit, and routing where the index does not reach: an update or delete
+without its old row, or a change inside a rule's subqueries, visits every
+unit of the rule on the engine loop (`docs/bench/routing.md`), so a bulk
+update of a table one principal holds thousands of units on is seconds
+in which nothing else is routed. After each, the engine must still
+answer `/health`.
 
 **Security checks.** `scripts/security.sh` runs govulncheck, staticcheck,
 gosec and `pnpm audit`, then every Go fuzzer briefly (`FUZZTIME`): the
@@ -911,7 +1012,7 @@ measurement asks for it.
 
 | Idea | Buys | Build when |
 | --- | --- | --- |
-| units indexed by parameter value (`col = $param` conjuncts; units holding an old key found by membership) | routing constant in units per rule | units per rule reach the thousands: the scan is about 40 ns per unit per changed row (`docs/bench/routing.md`) |
+| the routing index for changes without their old row (units holding the key found by membership, or the old value read from a wider replica identity) and for changes inside subqueries | updates and deletes under `REPLICA IDENTITY DEFAULT`, and subquery tables, routed without the scan | units per rule reach the thousands on a table that is updated often: the scan is about 40 ns per unit per changed row (`docs/bench/routing.md`); until then `REPLICA IDENTITY FULL` on that table gives the index its old rows, at FULL's WAL cost |
 | maintained sets (tier 2 in memory) | inserts and link changes without restricted queries; move-ins still need a query for row content | inserts or grants dominate latency (today at parity with or ahead of Electric) |
 | batched restricted queries (`LATERAL` over the units' parameters) | one query instead of one per unit when analysis cannot narrow the units | many units of one rule are affected per write |
 | bucketed checksums | resync sends only differing buckets | whole-unit `RESET`s are common after restarts |

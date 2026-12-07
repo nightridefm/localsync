@@ -33,6 +33,9 @@ type query struct {
 	// canon: also evaluate the unit's operands (Analysis.Slots) in the
 	// query's transaction; set by the loop when the unit has none yet.
 	canon bool
+	// pend: made from the unit's pending restrictions (pendingQuery), so a
+	// round that does not start it just leaves them pending.
+	pend bool
 
 	// results
 	vals []string
@@ -151,6 +154,13 @@ func paramArgs(params []string) []any {
 	return args
 }
 
+// lockTimeout (ms) is how long a query waits for a table lock before it
+// fails and is retried (failed). Everything waits for a round to end, so
+// a query behind a migration's lock must not hold its round for as long
+// as the lock lasts; set in the query's own first statement, at no extra
+// round trip.
+const lockTimeout = "1000"
+
 // run executes the query in its own REPEATABLE READ snapshot. Simple
 // protocol: parameters are sent as literals Postgres types from context,
 // and results come back as text, the same form pgoutput uses.
@@ -159,12 +169,12 @@ func (q *query) run(ctx context.Context, pool *pgxpool.Pool, snapID string) {
 		var err error
 		if snapID != "" {
 			// Part of a round: the leader already captured S and lsnS.
-			if _, err := tx.Exec(ctx, "SET TRANSACTION SNAPSHOT "+rules.Literal(snapID), pgx.QueryExecModeSimpleProtocol); err != nil {
+			if _, err := tx.Exec(ctx, "SET TRANSACTION SNAPSHOT "+rules.Literal(snapID)+"; SET LOCAL lock_timeout = "+lockTimeout, pgx.QueryExecModeSimpleProtocol); err != nil {
 				return err
 			}
 		} else {
 			var snap, lsn string
-			if err := tx.QueryRow(ctx, "SELECT pg_current_snapshot()::text, pg_current_wal_insert_lsn()::text", pgx.QueryExecModeSimpleProtocol).Scan(&snap, &lsn); err != nil {
+			if err := tx.QueryRow(ctx, "SELECT pg_current_snapshot()::text, pg_current_wal_insert_lsn()::text, set_config('lock_timeout', '"+lockTimeout+"', true)", pgx.QueryExecModeSimpleProtocol).Scan(&snap, &lsn, new(string)); err != nil {
 				return err
 			}
 			if q.snap, err = parseSnapshot(snap); err != nil {

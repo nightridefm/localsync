@@ -238,10 +238,10 @@ SQL run directly in Postgres.
 
 | | What it does |
 | --- | --- |
-| Capability harness | 30 scenarios, each comparing client state with the oracle ([`docs/capability-matrix.md`](docs/capability-matrix.md)) |
+| Capability harness | 34 scenarios, each comparing client state with the oracle ([`docs/capability-matrix.md`](docs/capability-matrix.md)) |
 | Smash simulation | randomised workloads, many clients and subscription churn, with engine and walsender kills |
 | Browser smoke | real localdb in headless Chrome over OPFS and workers |
-| Hostile suite | leak attempts with hostile parameters, bad tokens, malformed frames, connection and unit exhaustion |
+| Hostile suite | leak attempts with hostile parameters, bad tokens, malformed frames, connection and unit exhaustion, repeated whole fetches, a bulk write meeting units that wait, a locked table, connections that stop reading |
 | Security checks | govulncheck, staticcheck, gosec, pnpm audit, and fuzzers for the wire codec, SQL literals and parameters |
 | Gateway checks | WSS, HTTPS and a hostile middlebox through a TLS nginx |
 

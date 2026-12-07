@@ -5,7 +5,7 @@
 // new connection, so the haves it carries are exactly what the client has
 // applied. The connection is a WebSocket, or HTTP requests where WebSockets
 // fail (http.ts).
-import { Applier, type Db } from './apply.ts'
+import { Applier, type ApplyResult, type Db, type UnitsResult } from './apply.ts'
 import { MSG_FRAME_PART, type UnitDesc } from './codec.ts'
 import { type Conn, HttpConn, httpUrlFor, WsConn } from './http.ts'
 
@@ -87,9 +87,16 @@ const firstMs = 10_000
 const firstStreamMs = 5_000
 const firstPollMs = 30_000
 const idleMs = 45_000
+// For the app's token: under the engine's own wait for a WANT, so that a
+// slow token endpoint is not taken for a transport that does not work.
+const tokenMs = 8_000
 // After WebSockets failed this often in a row, use HTTP.
 const wsFailLimit = 2
 const wsRetryMs = 10 * 60_000
+// The wait before a reconnect: it doubles (up to retryMaxMs) for each
+// connection in a row that failed or never answered.
+const retryMs = 250
+const retryMaxMs = 10_000
 
 // A unit is a rule, its parameters and the principal: the same rule for
 // someone else (another user signing in on this database, a masquerade) is
@@ -106,7 +113,7 @@ const defKey = (w: Want, sub: string) =>
  * The token's claims, unverified: the engine verifies tokens, the client
  * only names its state by `sub` and schedules refreshes by `exp`.
  */
-function claimsOf(token: string): { sub?: unknown; exp?: unknown } {
+function claimsOf(token: string): { sub?: unknown; exp?: unknown; iat?: unknown } {
 	try {
 		return JSON.parse(atob(token.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/')))
 	} catch {
@@ -134,6 +141,15 @@ export class SyncClient {
 	private sent = new Map<number, Want>()
 	private refused: WantError[] = []
 	private failing: WantError[] = []
+	/**
+	 * Wants the local database cannot store (apply.ts), by defKey without
+	 * the principal: left out of every WANT from then on. Asked again, the
+	 * engine would send them whole again, and over long polls each such
+	 * answer ends the response.
+	 */
+	private unstorable = new Map<string, WantError>()
+	/** Notes about columns not stored, already passed on. */
+	private noted = new Set<string>()
 	private watch: ReturnType<typeof setTimeout> | null = null
 	private mode: ConnMode
 	private wsFailures = 0
@@ -144,7 +160,7 @@ export class SyncClient {
 	private wants: Want[] = []
 	private epoch = ''
 	private stopped = true
-	private backoff = 250
+	private backoff = retryMs
 	private timer: ReturnType<typeof setTimeout> | null = null
 	private refreshTimer: ReturnType<typeof setTimeout> | null = null
 	private run: Run
@@ -179,6 +195,8 @@ export class SyncClient {
 	start(wants: Want[]): void {
 		this.wants = wants
 		this.stopped = false
+		// The local tables may have changed while stopped.
+		this.unstorable.clear()
 		if (!this.auto) {
 			this.connect()
 			return
@@ -224,9 +242,9 @@ export class SyncClient {
 		this.rewant()
 	}
 
-	/** The wants the engine does not serve now (refused, then failing). */
+	/** The wants not served now: refused, not storable here, then failing. */
 	get wantErrors(): WantError[] {
-		return [...this.refused, ...this.failing]
+		return [...this.refused, ...this.unstorable.values(), ...this.failing]
 	}
 
 	/**
@@ -260,10 +278,18 @@ export class SyncClient {
 		return Number(db.all('SELECT id FROM _lsync_unit WHERE def = ?', [key])[0]![0])
 	}
 
-	private async sendWant(): Promise<void> {
-		const wantList = this.wants
-		// The token first: its subject names the units (defKey).
-		const token = await this.opts.token()
+	private async sendWant(conn: Conn): Promise<void> {
+		const wantList = this.wants.filter((w) => !this.unstorable.has(defKey(w, '')))
+		// The token first: its subject names the units (defKey). Not waited
+		// for without end: a token request that hangs would hold the client
+		// with no connection and no retry.
+		const token = await new Promise<string>((resolve, reject) => {
+			const late = setTimeout(() => reject(new Error('no token in time')), tokenMs)
+			Promise.resolve()
+				.then(() => this.opts.token())
+				.then(resolve, reject)
+				.finally(() => clearTimeout(late))
+		})
 		const sub = subOf(token)
 		const { state, wants, have } = await this.enqueue(() =>
 			this.run((db) => {
@@ -283,8 +309,10 @@ export class SyncClient {
 				}
 			})
 		)
-		const conn = this.conn
-		if (!conn?.open) return
+		// Only on the connection this WANT was made for: sent on a later
+		// one, after that one's own, it would leave the engine serving an
+		// earlier want list.
+		if (this.conn !== conn || !conn.open) return
 		this.sent = new Map(wants.map((w) => [w.id, { rule: w.rule, params: w.params }]))
 		conn.send(
 			JSON.stringify({
@@ -323,13 +351,20 @@ export class SyncClient {
 
 	/**
 	 * The engine stops serving a connection when its token expires, so
-	 * re-send WANT (same wants, fresh token) a minute before that.
+	 * re-send WANT (same wants, fresh token) shortly before that.
 	 */
 	private scheduleRefresh(token: string): void {
 		if (this.refreshTimer) clearTimeout(this.refreshTimer)
-		const { exp } = claimsOf(token)
+		const { exp, iat } = claimsOf(token)
 		if (typeof exp !== 'number') return
-		const delay = Math.max(5_000, exp * 1000 - Date.now() - 60_000)
+		let left = exp * 1000 - Date.now()
+		// Expired already by this clock, so the clock is what is off: go
+		// by the token's lifetime instead.
+		if (left <= 0 && typeof iat === 'number') left = (exp - iat) * 1000
+		// A minute before the end, or a quarter of what is left of a short
+		// one: a fixed minute would reconnect a client with minute-long
+		// tokens every few seconds.
+		const delay = Math.max(5_000, left - Math.min(60_000, left / 4))
 		this.refreshTimer = setTimeout(() => this.rewant(), delay)
 	}
 
@@ -354,23 +389,29 @@ export class SyncClient {
 		void this.enqueue(async () => this.applier.resetRefs())
 		// The next HTTP request of a live client is not a reconnect.
 		if (this.state !== 'open' && this.state !== 'live') this.setState('connecting')
+		// From here, not from the WANT: a WebSocket that never opens (a
+		// network that drops them silently) would hold a client that has a
+		// working transport to return to.
+		if (this.mode === 'websocket') this.watchdog(conn, firstMs)
 		conn.onopen = () => {
 			if (this.conn !== conn) return
-			this.sendWant().catch((err: unknown) => {
+			// It opened; from here the wait is for the token (sendWant).
+			if (this.watch) clearTimeout(this.watch)
+			this.sendWant(conn).catch((err: unknown) => {
+				if (this.conn !== conn) return
 				// No token, no WANT: close, so the retry (with backoff) fetches
 				// one again instead of leaving an idle connection.
 				const status = (err as { status?: unknown } | null)?.status
 				this.lastHttpStatus = typeof status === 'number' ? status : undefined
 				this.error(`token: ${String(err)}`)
 				this.failed = true
-				if (this.conn === conn) conn.close()
+				conn.close()
 			})
 		}
 		conn.onmessage = (data) => {
 			if (this.conn !== conn) return
 			if (!this.heard) {
 				this.heard = true
-				this.backoff = 250
 				if (this.mode === 'websocket') this.wsFailures = 0
 				if (this.state !== 'live') this.setState('open')
 				this.storeMode()
@@ -380,39 +421,73 @@ export class SyncClient {
 		}
 		conn.onclose = (clean) => {
 			if (this.conn !== conn) return
-			this.conn = null
 			if (this.watch) clearTimeout(this.watch)
-			if (this.stopped) return
-			if (!this.heard && this.auto) {
-				if (this.mode === 'websocket' && ++this.wsFailures >= wsFailLimit) {
-					this.mode = 'stream'
-					this.httpSince = Date.now()
-					this.error('WebSocket failed; trying HTTP')
-					this.setState('closed')
-					this.connect()
-					return
-				}
-				if (this.mode !== 'websocket') {
-					// HTTP failed too: likely the engine is down, not the
-					// network. Alternate until one of them answers.
-					this.mode = 'websocket'
-					this.wsFailures = wsFailLimit - 1
-				}
-			}
-			if (clean && this.heard && !this.failed) {
-				// The engine ended the connection on purpose (an HTTP response
-				// that ran its course, a restart): the next one, at once.
+			// Behind the frames it delivered: whether they applied decides
+			// how soon the next connection follows.
+			void this.enqueue(async () => this.ended(conn, clean))
+		}
+	}
+
+	/**
+	 * conn is over: connect again. At once when the engine ended it on
+	 * purpose, after the shortest wait when it worked until it broke, and
+	 * after a wait that doubles for every connection in a row that failed
+	 * (the engine refused it, a frame did not apply) or never answered. An
+	 * answer alone proves nothing: a client that cannot store what the
+	 * engine sends would reconnect at the shortest wait for ever.
+	 */
+	private ended(conn: Conn, clean: boolean): void {
+		if (this.conn !== conn) return
+		this.conn = null
+		if (this.watch) clearTimeout(this.watch)
+		if (this.stopped) return
+		// Not when the token could not be had (failed): that says nothing
+		// about the transport.
+		if (!this.heard && !this.failed && this.auto) {
+			if (this.mode === 'websocket' && ++this.wsFailures >= wsFailLimit) {
+				// To the HTTP mode that worked here before, if one did: after
+				// the periodic WebSocket retry, a client on long polls would
+				// otherwise wait out the held-back stream again. Nothing is
+				// reported: the client is where it was, on another transport.
+				this.mode = this.storedMode === 'poll' ? 'poll' : 'stream'
+				this.httpSince = Date.now()
+				this.error('WebSocket failed; trying HTTP')
 				this.connect()
 				return
 			}
-			this.setState('closed', {
-				error: this.lastError || 'connection closed',
-				retryInMs: this.backoff,
-				httpStatus: this.lastHttpStatus,
-			})
-			this.timer = setTimeout(() => this.connect(), this.backoff)
-			this.backoff = Math.min(this.backoff * 2, 10_000)
+			if (this.mode !== 'websocket') {
+				// HTTP failed too: likely the engine is down, not the
+				// network. Alternate until one of them answers.
+				this.mode = 'websocket'
+				this.wsFailures = wsFailLimit - 1
+			}
 		}
+		if (this.heard && !this.failed) {
+			this.backoff = retryMs
+			if (clean) {
+				// An HTTP response that ran its course, a restart.
+				this.connect()
+				return
+			}
+		}
+		this.setState('closed', {
+			error: this.lastError || 'connection closed',
+			retryInMs: this.backoff,
+			httpStatus: this.lastHttpStatus,
+		})
+		this.timer = setTimeout(() => this.connect(), this.backoff)
+		this.backoff = Math.min(this.backoff * 2, retryMaxMs)
+	}
+
+	/**
+	 * A frame of conn was not applied as the engine meant it: conn is over
+	 * now, so no later frame of it is applied on top of the gap.
+	 */
+	private fail(conn: Conn): void {
+		if (this.conn !== conn) return
+		this.failed = true
+		conn.close()
+		this.ended(conn, false)
 	}
 
 	private setState(s: SyncState, detail?: CloseDetail): void {
@@ -444,10 +519,40 @@ export class SyncClient {
 			const m = JSON.parse(data) as UnitsMsg | FailuresMsg | SyncedMsg | ErrorMsg | BeatMsg
 			if (m.type === 'units') {
 				this.epoch = m.epoch
-				void this.enqueue(() => this.run((db) => this.applier.setUnits(db, m.units)))
 				const refused = this.wantErrorsOf(m.errors ?? [], true)
 				for (const e of refused) this.error(`want ${e.rule}: ${e.error}`)
 				this.setWantErrors(refused, this.wantErrorsOf(m.failures ?? [], false))
+				void this.enqueue(async () => {
+					if (this.conn !== conn) return
+					let r: UnitsResult
+					try {
+						r = await this.run((db) => this.applier.setUnits(db, m.units))
+					} catch (err) {
+						this.error(`units failed: ${String(err)}`)
+						this.fail(conn)
+						return
+					}
+					for (const note of r.notes) {
+						if (this.noted.has(note)) continue
+						this.noted.add(note)
+						this.opts.onError?.(note)
+					}
+					if (r.reshaped.length) {
+						// This WANT claimed rows stored under other columns. The
+						// claims are withdrawn now: the next WANT gets them whole.
+						this.opts.onError?.(`local table ${r.reshaped.join(', ')} changed; resyncing`)
+						this.rewant()
+						return
+					}
+					// A want the local database cannot hold is as refused as
+					// one the engine does not serve; the others sync.
+					if (!r.unstorable.length) return
+					for (const e of this.wantErrorsOf(r.unstorable, true)) {
+						this.error(`want ${e.rule}: ${e.error}`)
+						this.unstorable.set(defKey(e, ''), e)
+					}
+					this.opts.onWantErrors?.(this.wantErrors)
+				})
 			} else if (m.type === 'failures') {
 				for (const e of m.failures) this.error(`unit ${e.id}: ${e.error}`)
 				this.setWantErrors(null, this.wantErrorsOf(m.failures, false))
@@ -455,7 +560,10 @@ export class SyncClient {
 				// After the frame before it is applied: 'live' means the local
 				// database holds it.
 				void this.enqueue(async () => {
-					if (this.conn === conn) this.setState('live')
+					if (this.conn !== conn) return
+					// Caught up: a failure after this is the first in a row.
+					this.backoff = retryMs
+					this.setState('live')
 				})
 			} else if (m.type === 'error') {
 				this.failed = true
@@ -473,23 +581,26 @@ export class SyncClient {
 		const parts = this.parts.length ? [...this.parts, buf] : buf
 		this.parts = []
 		const epoch = this.epoch
-		this.enqueue(() => this.run((db) => this.applier.apply(db, parts, epoch))).then(
-			(r) => {
-				this.opts.onCommit?.(r.tables, r.rows)
-				if (r.drift.length) {
-					// Checksum drift: the unit is excluded from `have` on the next
-					// WANT, so the engine re-sends it whole.
-					this.error(
-						`checksum drift in units ${r.drift.join(', ')}; resyncing (${r.why.join('; ')})`
-					)
-					conn.close()
-				}
-			},
-			(err: unknown) => {
+		void this.enqueue(async () => {
+			// Frames of a connection that is over are dropped with it: the
+			// next WANT's haves say what was applied.
+			if (this.conn !== conn) return
+			let r: ApplyResult
+			try {
+				r = await this.run((db) => this.applier.apply(db, parts, epoch))
+			} catch (err) {
 				this.error(`apply failed: ${String(err)}`)
-				conn.close()
+				this.fail(conn)
+				return
 			}
-		)
+			this.opts.onCommit?.(r.tables, r.rows)
+			if (r.drift.length) {
+				// Checksum drift: the unit is excluded from `have` on the next
+				// WANT, so the engine re-sends it whole.
+				this.error(`checksum drift in units ${r.drift.join(', ')}; resyncing (${r.why.join('; ')})`)
+				this.fail(conn)
+			}
+		})
 	}
 
 	private error(msg: string): void {

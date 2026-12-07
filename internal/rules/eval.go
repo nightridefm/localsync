@@ -73,6 +73,26 @@ func (e andExpr) Eval(r Row, p []string) Tri {
 	return out
 }
 
+// EqConjunct finds `col = operand` in e or among its top-level AND
+// conjuncts, for an operand ok accepts: e is TRUE on a row only when the
+// row's col is, bytewise, the unit's value for that operand. That is what
+// lets units be looked up by the value instead of each evaluating e.
+func EqConjunct(e Expr, ok func(operand int) bool) (col, op int, found bool) {
+	switch x := e.(type) {
+	case cmpExpr:
+		if x.eq && ok(int(x.rhs)) {
+			return x.col, int(x.rhs), true
+		}
+	case andExpr:
+		for _, c := range x {
+			if col, op, found = EqConjunct(c, ok); found {
+				return col, op, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
 type orExpr []Expr
 
 func (e orExpr) Eval(r Row, p []string) Tri {

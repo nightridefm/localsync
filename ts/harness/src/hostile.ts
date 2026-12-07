@@ -7,15 +7,20 @@
 //   does not, whatever the engine does with the input;
 // - protocol and auth abuse on raw sockets: forged or malformed tokens,
 //   parameters the rule does not declare, malformed and oversized messages;
-// - resource exhaustion: connections that never authenticate, and one
-//   authenticated client churning through units. These check the engine
-//   bounds what an attacker can pin, not just that it survives.
+// - resource exhaustion: connections that never authenticate, one
+//   authenticated client churning through units, and one fetching a large
+//   unit whole over and over (what a client that cannot store its rows
+//   does by accident), a bulk write arriving while one principal's
+//   units wait for their queries, a table locked in the database, and
+//   connections that stop reading. These check the engine bounds what an attacker can
+//   pin or take from others, not just that it survives.
 //
 // After every attack the engine must still answer /health.
 //
 //   pnpm harness hostile [--only=leak-params,churn]
 import { createHmac, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import net from 'node:net'
 import { parseArgs } from 'node:util'
 
 import { introspect } from './catalog.ts'
@@ -121,6 +126,25 @@ async function healthy(): Promise<void> {
 async function engineUnits(): Promise<number> {
 	const r = (await (await fetch(`${HTTP_URL}/debug/units`)).json()) as { units: unknown[] | null }
 	return r.units?.length ?? 0
+}
+
+/** Counters from /metrics, by name without the localsync_ prefix. */
+async function counters(): Promise<Record<string, number>> {
+	const out: Record<string, number> = {}
+	for (const line of (await (await fetch(`${HTTP_URL}/metrics`)).text()).split('\n')) {
+		const m = /^localsync_(\w+) (\S+)$/.exec(line)
+		if (m) out[m[1]!] = Number(m[2])
+	}
+	return out
+}
+
+/** CPU seconds the process has used (user and system). */
+function cpuSeconds(pid: number | undefined): number {
+	if (!pid) return NaN
+	// After the command name, which may hold spaces: utime and stime are
+	// the 12th and 13th fields, in ticks (100 a second on Linux).
+	const f = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1)!.split(' ')
+	return (Number(f[11]) + Number(f[12])) / 100
 }
 
 function rssMiB(pid: number | undefined): number {
@@ -474,9 +498,269 @@ const attacks: Attack[] = [
 			return `${N} silent connections closed in ${((Date.now() - start) / 1000).toFixed(1)}s; ${perConn.toFixed(0)} KiB each meanwhile`
 		},
 	},
+	// Before churn, whose units linger in the engine and keep it querying:
+	// this measures one principal's cost on an engine with nothing else to
+	// do.
+	{
+		id: 'refetch',
+		title:
+			'one principal fetching a large unit whole, over and over, costs the database nothing and others little',
+		async run(ctx, adapter) {
+			const p = ctx.principal()
+			const rows = 20_000
+			let project = ''
+			await ctx.write(async (q) => {
+				const w = await seedWorld(q, {
+					orgs: 1,
+					projects: 1,
+					tasks: rows,
+					comments: 0,
+					memberOf: [[p.sub]],
+				})
+				project = w.projects[0]!
+				await q(`INSERT INTO tag VALUES (gen_random_uuid(), 'before')`)
+			})
+			// Someone else, on another unit: how long a change takes to reach
+			// them is what the flood could take away.
+			const other = await ctx.connect(ctx.principal('other'), ['tags'])
+			await ctx.converge(other)
+			const latency = async () => {
+				await ctx.write(`INSERT INTO tag VALUES (gen_random_uuid(), 'probe')`)
+				return ctx.converge(other)
+			}
+			let quiet = 0
+			for (let i = 0; i < 5; i++) quiet = Math.max(quiet, await latency())
+
+			// Empty haves: the engine sends the whole unit, every time.
+			const msg = want(mintToken(p.sub), [{ id: 1, rule: 'project_tasks', params: { project } }])
+			const fetchWhole = () =>
+				new Promise<number>((resolve, reject) => {
+					const ws = new WebSocket(WS_URL)
+					ws.binaryType = 'arraybuffer'
+					let bytes = 0
+					const timer = setTimeout(() => {
+						ws.close()
+						reject(new Fail('a fetch of the unit did not finish in 30s'))
+					}, 30_000)
+					ws.onopen = () => ws.send(msg)
+					ws.onmessage = (ev) => {
+						if (typeof ev.data !== 'string') bytes += (ev.data as ArrayBuffer).byteLength
+						else if (ev.data.includes('"synced"')) {
+							clearTimeout(timer)
+							ws.close()
+							resolve(bytes)
+						}
+					}
+					ws.onerror = () => {}
+				})
+			const size = await fetchWhole()
+
+			const pid = adapter.enginePid()
+			const before = await counters()
+			const rss0 = rssMiB(pid)
+			const cpu0 = cpuSeconds(pid)
+			const start = Date.now()
+			const fetches = 1500
+			const atOnce = 20
+			let flooding = true
+			let worst = 0
+			let lost: unknown
+			const watching = (async () => {
+				try {
+					while (flooding) worst = Math.max(worst, await latency())
+				} catch (err) {
+					lost = err
+				}
+			})()
+			try {
+				for (let i = 0; i < fetches; i += atOnce)
+					await Promise.all(Array.from({ length: atOnce }, fetchWhole))
+			} finally {
+				flooding = false
+				await watching
+			}
+			if (lost) throw lost
+			const secs = (Date.now() - start) / 1000
+			const after = await counters()
+			const queries = after.snapshot_queries_total! - before.snapshot_queries_total!
+			const sent = (after.sent_bytes_total! - before.sent_bytes_total!) / (1 << 20)
+			const cpu = cpuSeconds(pid) - cpu0
+			await sleep(2000)
+			const rss = rssMiB(pid) - rss0
+			await healthy()
+			const note =
+				`${fetches} fetches of a ${rows}-row unit (${(size / (1 << 20)).toFixed(1)} MiB) in ${secs.toFixed(1)}s: ` +
+				`${queries} snapshot queries, ${sent.toFixed(0)} MiB sent for ${((fetches * msg.length) / 1024).toFixed(0)} KiB asked, ` +
+				`${((cpu / fetches) * 1000).toFixed(1)} ms engine CPU each, ${rss < 0 ? '' : '+'}${rss.toFixed(0)} MiB; ` +
+				`a change reaches another client in ${worst}ms at worst (${quiet}ms when quiet)`
+			// The unit is in memory: joining it again must not reach Postgres
+			// (one query at most, should its cached snapshot expire meanwhile).
+			if (queries > 1) throw new Fail(note)
+			if (rss > 512) throw new Fail(note)
+			if (worst > 2000) throw new Fail(note)
+			return note
+		},
+	},
+	{
+		id: 'lock',
+		title: 'a table locked in the database (a migration) holds up only the units that read it',
+		async run(ctx) {
+			const p = ctx.principal()
+			await ctx.write((q) =>
+				seedWorld(q, { orgs: 1, projects: 1, tasks: 10, comments: 0, memberOf: [[p.sub]] })
+			)
+			const held = 8000
+			let locked = () => {}
+			const isLocked = new Promise<void>((resolve) => (locked = resolve))
+			const lock = db.tx(async (q) => {
+				await q('LOCK TABLE task IN ACCESS EXCLUSIVE MODE')
+				locked()
+				await sleep(held)
+			})
+			try {
+				await isLocked
+				// A first load that reads the locked table: its query waits.
+				const waiting = await ctx.connect(p, ['tasks'])
+				// It is told its want is failing meanwhile, which is the truth.
+				waiting.unchecked = true
+				await sleep(300)
+				const other = ctx.principal('other')
+				const start = Date.now()
+				// A unit of its own, so that it needs a query.
+				const c = await ctx.connect(other, ['mutations'])
+				await caughtUp(c)
+				const load = Date.now() - start
+				await lock
+				// And the one that waited is served once the lock is gone.
+				await ctx.converge(waiting)
+				await healthy()
+				const note = `task locked for ${held}ms with a first load waiting on it: another principal's first load of another table took ${load}ms; the waiting one was served after`
+				if (load > 3000) throw new Fail(note)
+				return note
+			} finally {
+				await lock.catch(() => {})
+			}
+		},
+	},
+	{
+		id: 'stalled',
+		title: "one principal with many connections that stop reading cannot fill the engine's memory",
+		async run(ctx, adapter) {
+			const p = ctx.principal()
+			let world!: Awaited<ReturnType<typeof seedWorld>>
+			await ctx.write(async (q) => {
+				world = await seedWorld(q, {
+					orgs: 1,
+					projects: 1,
+					tasks: 200,
+					comments: 0,
+					memberOf: [[p.sub]],
+				})
+			})
+			const pid = adapter.enginePid()
+			const body = want(mintToken(p.sub), [{ id: 1, rule: 'tasks' }])
+			// Raw sockets that send the WANT and never read the answer.
+			const conns = 96
+			const sockets: net.Socket[] = []
+			let ended = 0
+			for (let i = 0; i < conns; i++) {
+				const s = net.connect(PORT, '127.0.0.1')
+				s.on('error', () => {})
+				s.on('close', () => ended++)
+				s.write(
+					`POST /sync/http HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
+				)
+				s.pause()
+				sockets.push(s)
+			}
+			await sleep(1000)
+			const rss0 = rssMiB(pid)
+			// 4 MB of changes to its unit a time, more in all than one
+			// connection may have queued.
+			let peak = 0
+			let sent = 0
+			try {
+				for (let i = 0; i < 24; i++) {
+					await ctx.write((q) =>
+						q(`UPDATE task SET title = repeat($2, 20000) WHERE project_id = $1`, [
+							world.projects[0],
+							String(i % 10),
+						])
+					)
+					sent += 4
+					for (let j = 0; j < 10; j++) {
+						peak = Math.max(peak, rssMiB(pid) - rss0)
+						if (peak > 768) {
+							// Before it takes the machine's memory with it.
+							process.kill(pid!, 'SIGKILL')
+							await adapter.restartServer()
+							throw new Fail(
+								`${conns} connections not reading, ${sent} MB of changes to their unit: engine memory +${peak.toFixed(0)} MiB and growing; stopped`
+							)
+						}
+						await sleep(50)
+					}
+				}
+				await healthy()
+				return `${conns} connections not reading, ${sent} MB of changes to their unit: engine memory +${peak.toFixed(0)} MiB at most, ${ended} of them closed by the engine`
+			} finally {
+				for (const s of sockets) s.destroy()
+			}
+		},
+	},
+	{
+		id: 'backlog',
+		title:
+			"a bulk write that meets one principal's units while they wait for a query cannot exhaust memory",
+		async run(ctx, adapter) {
+			const p = ctx.principal()
+			const pid = adapter.enginePid()
+			const rss0 = rssMiB(pid)
+			// Committed, and still on its way through the engine when the
+			// WANT arrives: its rows meet units that cannot be evaluated on
+			// the row yet, each of which is owed a query for every row.
+			const rows = 200_000
+			await ctx.write((q) =>
+				seedWorld(q, { orgs: 1, projects: 1, tasks: rows, comments: 0, memberOf: [[p.sub]] })
+			)
+			const wants = Array.from({ length: 1000 }, (_, j) => ({
+				id: j + 1,
+				rule: 'project_tasks',
+				params: { project: randomUUID() },
+			}))
+			const ws = new WebSocket(WS_URL)
+			let served = false
+			let closed = false
+			ws.onopen = () => ws.send(want(mintToken(p.sub), wants))
+			ws.onmessage = (ev) => {
+				if (typeof ev.data === 'string' && ev.data.includes('"type":"synced"')) served = true
+			}
+			ws.onclose = () => (closed = true)
+			const start = Date.now()
+			let peak = 0
+			while (!served) {
+				peak = Math.max(peak, rssMiB(pid) - rss0)
+				if (peak > 1024) {
+					// Before it takes the machine's memory with it.
+					process.kill(pid!, 'SIGKILL')
+					await adapter.restartServer()
+					throw new Fail(
+						`${wants.length} units waiting and a ${rows}-row write: engine memory +${peak.toFixed(0)} MiB after ${Date.now() - start}ms and growing; stopped`
+					)
+				}
+				if (closed || Date.now() - start > 120_000)
+					throw new Fail(`the wants were not served (${closed ? 'connection closed' : '120s'})`)
+				await sleep(50)
+			}
+			ws.close()
+			await healthy()
+			return `${wants.length} units waiting and a ${rows}-row write: served in ${Date.now() - start}ms, engine memory +${peak.toFixed(0)} MiB at most`
+		},
+	},
 	{
 		id: 'churn',
-		title: 'one principal churning through units cannot grow the engine without bound',
+		title:
+			'one principal churning through units cannot grow the engine without bound, or keep others waiting',
 		async run(ctx, adapter) {
 			const p = ctx.principal()
 			await ctx.write((q) =>
@@ -503,8 +787,25 @@ const attacks: Attack[] = [
 			const units = (await engineUnits()) - before
 			const rss = rssMiB(adapter.enginePid()) - rss0
 			await healthy()
-			const note = `${rounds} connections x 2000 new units (${r}): ${units} units in memory after, +${rss.toFixed(0)} MiB`
+			let note = `${rounds} connections x 2000 new units (${r}): ${units} units in memory after, ${rss < 0 ? '' : '+'}${rss.toFixed(0)} MiB`
 			if (units > 10_000) throw new Fail(note)
+			// The units linger, and a write to a table they read queues a
+			// query for each. Someone else's first load, asked for once
+			// those are queued, must not wait for them all: a round is
+			// shared between principals.
+			const other = ctx.principal('other')
+			await ctx.write((q) =>
+				// Many rows, so that each of those queries has something to read.
+				seedWorld(q, { orgs: 1, projects: 1, tasks: 20_000, comments: 0, memberOf: [[other.sub]] })
+			)
+			for (let i = 0; i < 100 && !(await counters()).units_pending; i++) await sleep(20)
+			const queued = (await counters()).units_pending
+			const start = Date.now()
+			const c = await ctx.connect(other, ['tasks'])
+			await ctx.converge(c)
+			const load = Date.now() - start
+			note += `; with ${queued} of them queued for a query, another principal's first load took ${load}ms`
+			if (load > 5000) throw new Fail(note)
 			return note
 		},
 	},

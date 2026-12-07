@@ -107,7 +107,13 @@ export function localsyncTransport(ctx: TransportContext, options: unknown): Tra
 		onCommit: (tables, rows) => ctx.committed([...tables], rows),
 		onError: (m) => ctx.log?.(`localsync: ${m}`),
 		onState: (s, detail) => {
-			if (s === 'open') return // connected, still catching up: stays 'connecting'
+			if (s === 'open') {
+				// Connected, still catching up: 'connecting', which the app
+				// already has unless a new want list ended 'live'.
+				if (live) ctx.status({ state: 'connecting' })
+				live = false
+				return
+			}
 			live = s === 'live'
 			if (s === 'connecting') ctx.status({ state: 'connecting' })
 			else if (s === 'live') {

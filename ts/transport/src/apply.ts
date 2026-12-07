@@ -34,14 +34,14 @@ CREATE TABLE IF NOT EXISTS _lsync_member (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS _lsync_member_row ON _lsync_member (tbl, pk);
 CREATE TABLE IF NOT EXISTS _lsync_unit (id INTEGER PRIMARY KEY, def TEXT NOT NULL UNIQUE, checksum TEXT);
-CREATE TABLE IF NOT EXISTS _lsync_table (tbl TEXT PRIMARY KEY, pk_cols TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS _lsync_table (tbl TEXT PRIMARY KEY, pk_cols TEXT NOT NULL, cols TEXT);
 CREATE TABLE IF NOT EXISTS _lsync_state (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `
 
 // Databases synced before _lsync_table: unit rows carried held / drift flags
 // and their table's key columns. Ids are kept (WANTs already sent use them).
 const MIGRATE_UNIT_FLAGS = `
-INSERT OR IGNORE INTO _lsync_table SELECT tbl, pk_cols FROM _lsync_unit WHERE tbl IS NOT NULL AND pk_cols IS NOT NULL;
+INSERT OR IGNORE INTO _lsync_table (tbl, pk_cols) SELECT tbl, pk_cols FROM _lsync_unit WHERE tbl IS NOT NULL AND pk_cols IS NOT NULL;
 CREATE TABLE _lsync_unit_new (id INTEGER PRIMARY KEY, def TEXT NOT NULL UNIQUE, checksum TEXT);
 INSERT INTO _lsync_unit_new SELECT id, def, CASE WHEN held = 1 AND drift = 0 THEN checksum END FROM _lsync_unit;
 DROP TABLE _lsync_unit;
@@ -50,13 +50,46 @@ ALTER TABLE _lsync_unit_new RENAME TO _lsync_unit
 
 export type ApplyResult = { tables: Set<string>; rows: number; drift: number[]; why: string[] }
 
+export type UnitsResult = {
+	/** Units the local table cannot store, and why: they are not held. */
+	unstorable: Array<{ id: number; error: string }>
+	/**
+	 * Local tables whose columns are not the ones their rows were stored
+	 * with. Their units no longer claim a checksum, but the WANT that got
+	 * this answer did: it must be sent again.
+	 */
+	reshaped: string[]
+	/** Descriptor columns that are not stored, for the log. */
+	notes: string[]
+}
+
+// The descriptor columns a unit's local table has (as indexes), for units
+// whose table lacks some: an app a release behind the database. Those are
+// not stored; hashes are over the wire bytes, so checksums do not notice.
+const kept = new WeakMap<UnitDesc, number[]>()
+
+function storedColumns(u: UnitDesc): ColumnDesc[] {
+	const keep = kept.get(u)
+	return keep ? keep.map((i) => u.columns[i]!) : u.columns
+}
+
+type LocalTable = {
+	/** Lower-cased: SQLite matches column names without regard to case. */
+	names: Set<string>
+	/** NOT NULL columns without a default: an insert must supply them. */
+	required: string[]
+}
+
 // Hashes and checksums are unsigned 64-bit, stored as decimal text:
 // sqlite-wasm reads INTEGER columns into JS numbers, which would round them.
 
 export class Applier {
 	private schemaReady = false
-	/** Units by engine ref, for this connection (refs are per engine epoch). */
-	private byRef = new Map<number, UnitDesc>()
+	/**
+	 * Units by engine ref, for this connection (refs are per engine epoch);
+	 * null: the local table cannot store the unit, so its ops are skipped.
+	 */
+	private byRef = new Map<number, UnitDesc | null>()
 	/** Unit ids in the latest units message: anything else is dropped. */
 	private current = new Set<number>()
 	/** The next frame drops units held but no longer current. */
@@ -74,22 +107,121 @@ export class Applier {
 			for (const stmt of MIGRATE_UNIT_FLAGS.split(';')) if (stmt.trim()) db.exec(stmt)
 			db.exec('COMMIT')
 		}
+		// Databases synced before local columns were recorded: NULL takes
+		// the table as it is now. Until then every descriptor column was
+		// stored (or the frame failed), so no row lacks one.
+		if (!db.all(`SELECT 1 FROM pragma_table_info('_lsync_table') WHERE name = 'cols'`).length)
+			db.exec('ALTER TABLE _lsync_table ADD COLUMN cols TEXT')
 		this.schemaReady = true
 	}
 
-	setUnits(db: Db, units: UnitDesc[]): void {
-		this.ensureSchema(db)
-		this.current = new Set(units.map((u) => u.id))
-		this.sweep = true
-		for (const u of units) {
-			this.byRef.set(u.ref, u)
-			// How rows of the table are keyed, so they can be deleted later
-			// even when no unit on it is wanted any more.
-			db.exec('INSERT OR REPLACE INTO _lsync_table VALUES (?, ?)', [
-				u.table,
-				JSON.stringify(u.pk.map((i) => u.columns[i]!.name)),
-			])
+	/**
+	 * The local table's columns now. A table that holds rows stored under
+	 * other columns gives up its units' checksums, so the engine sends them
+	 * whole: a column the app has added since is then filled in for the
+	 * rows already here, which equal checksums would leave empty for ever.
+	 */
+	private localTable(db: Db, u: UnitDesc, out: UnitsResult): LocalTable {
+		const info = db.all('SELECT name, "notnull", dflt_value FROM pragma_table_info(?)', [u.table])
+		const names = info.map((r) => String(r[0]))
+		const cols = JSON.stringify(names)
+		const was = db.all('SELECT cols FROM _lsync_table WHERE tbl = ?', [u.table])[0]?.[0]
+		if (
+			typeof was === 'string' &&
+			was !== cols &&
+			db.all('SELECT 1 FROM _lsync_member WHERE tbl = ? LIMIT 1', [u.table]).length
+		) {
+			// Before the record below: interrupted in between, the next
+			// connection finds the change again.
+			db.exec(
+				'UPDATE _lsync_unit SET checksum = NULL WHERE id IN (SELECT unit FROM _lsync_member WHERE tbl = ?)',
+				[u.table]
+			)
+			out.reshaped.push(u.table)
 		}
+		// With how its rows are keyed, so they can be deleted later even
+		// when no unit on it is wanted any more.
+		db.exec('INSERT OR REPLACE INTO _lsync_table VALUES (?, ?, ?)', [
+			u.table,
+			JSON.stringify(u.pk.map((i) => u.columns[i]!.name)),
+			cols,
+		])
+		return {
+			names: new Set(names.map((n) => n.toLowerCase())),
+			required: info.filter((r) => r[1] && r[2] === null).map((r) => String(r[0])),
+		}
+	}
+
+	/**
+	 * Why the local table cannot store u's rows, or '' when it can. The
+	 * same for every unit with this upsert statement.
+	 */
+	private unstorable(db: Db, u: UnitDesc, t: LocalTable, upsert: string): string {
+		if (!t.names.size) return `no local table ${u.table}`
+		const sent = new Set(u.columns.map((c) => c.name.toLowerCase()))
+		const needs = t.required.filter((n) => !sent.has(n.toLowerCase()))
+		if (needs.length)
+			return `local table ${u.table} requires ${needs.join(', ')}, which the rule does not send`
+		// SQLite's own verdict on the statement that stores the rows (a key
+		// column missing, a primary key that is not the rule's).
+		try {
+			db.all(
+				`EXPLAIN ${upsert}`,
+				storedColumns(u).map(() => null)
+			)
+		} catch (err) {
+			return `local table ${u.table} cannot store the rule: ${err instanceof Error ? err.message : String(err)}`
+		}
+		return ''
+	}
+
+	setUnits(db: Db, units: UnitDesc[]): UnitsResult {
+		this.ensureSchema(db)
+		this.sweep = true
+		this.current = new Set()
+		const out: UnitsResult = { unstorable: [], reshaped: [], notes: [] }
+		const tables = new Map<string, LocalTable>()
+		// Units of one rule share the statement, and so the verdict on it.
+		const verdicts = new Map<string, string>()
+		for (const u of units) {
+			let t = tables.get(u.table)
+			if (!t) tables.set(u.table, (t = this.localTable(db, u, out)))
+			const names = t.names
+			const keep = u.columns.flatMap((c, i) => (names.has(c.name.toLowerCase()) ? [i] : []))
+			if (keep.length < u.columns.length) kept.set(u, keep)
+			const upsert = upsertSql(u)
+			let why = verdicts.get(upsert)
+			if (why === undefined) {
+				verdicts.set(upsert, (why = this.unstorable(db, u, t, upsert)))
+				if (!why && keep.length < u.columns.length) {
+					const lacks = u.columns.filter((c) => !names.has(c.name.toLowerCase())).map((c) => c.name)
+					out.notes.push(`local table ${u.table} has no column ${lacks.join(', ')}: not stored`)
+				}
+			}
+			if (why) {
+				// Not current: whatever is held of it goes with the next frame.
+				this.byRef.set(u.ref, null)
+				out.unstorable.push({ id: u.id, error: why })
+				continue
+			}
+			this.current.add(u.id)
+			this.byRef.set(u.ref, u)
+		}
+		return out
+	}
+
+	/**
+	 * Whether the local table still has the columns its rows are keyed by.
+	 * Not when the app dropped it, or rebuilt it under another key: the
+	 * rows went with it, and deleting them by key would fail.
+	 */
+	private keyed(db: Db, table: string): boolean {
+		const known = db.all('SELECT pk_cols FROM _lsync_table WHERE tbl = ?', [table])[0]
+		if (!known) return true
+		const local = new Set(
+			db.all('SELECT lower(name) FROM pragma_table_info(?)', [table]).map((r) => String(r[0]))
+		)
+		return (JSON.parse(String(known[0])) as string[]).every((n) => local.has(n.toLowerCase()))
 	}
 
 	resetRefs(): void {
@@ -135,6 +267,7 @@ export class Applier {
 		orphans: Map<string, SqlValue[]> | undefined
 	): bigint {
 		const sql = bulkUpsertSql(u)
+		const keep = kept.get(u)
 		// Per key, the last row wins (the upserts apply in order) and the
 		// first sighting decides what it replaced: each row counts once.
 		const hashes = new Map<string, bigint>()
@@ -148,7 +281,7 @@ export class Applier {
 			for (let i = start; i < end; i++) {
 				const op = ops[i]!
 				readRow(new Reader(op.bytes), u.columns, values)
-				rows.push(values.map(jsonable))
+				rows.push(keep ? keep.map((j) => jsonable(values[j]!)) : values.map(jsonable))
 				const key = JSON.stringify(u.pk.map((j) => jsonable(values[j]!)))
 				const h = memberHash(rowHash(u.columns, op.bytes))
 				if (!hashes.has(key)) fresh.push(key)
@@ -199,14 +332,20 @@ export class Applier {
 			// want the unit back under it.
 			if (this.sweep) {
 				const current = JSON.stringify([...this.current])
+				const keyed = new Map<string, boolean>()
 				for (const [id, tbl] of db.all(
 					'SELECT DISTINCT unit, tbl FROM _lsync_member WHERE unit NOT IN (SELECT value FROM json_each(?))',
 					[current]
 				)) {
-					for (const [pk] of db.all('SELECT pk FROM _lsync_member WHERE unit = ?', [id!]))
-						orphan({ table: tbl as string }, pk as string, JSON.parse(pk as string) as SqlValue[])
+					const table = tbl as string
+					let has = keyed.get(table)
+					if (has === undefined) keyed.set(table, (has = this.keyed(db, table)))
+					if (has) {
+						for (const [pk] of db.all('SELECT pk FROM _lsync_member WHERE unit = ?', [id!]))
+							orphan({ table }, pk as string, JSON.parse(pk as string) as SqlValue[])
+						tables.add(table)
+					}
 					db.exec('DELETE FROM _lsync_member WHERE unit = ?', [id!])
-					tables.add(tbl as string)
 				}
 				db.exec(
 					'UPDATE _lsync_unit SET checksum = NULL WHERE id NOT IN (SELECT value FROM json_each(?))',
@@ -215,7 +354,8 @@ export class Applier {
 			}
 			for (const f of frame.fragments) {
 				const u = this.byRef.get(f.ref)
-				if (!u) throw new Error(`frame references unknown unit ${f.ref}`)
+				if (u === undefined) throw new Error(`frame references unknown unit ${f.ref}`)
+				if (u === null) continue
 				tables.add(u.table)
 				this.fragNote = `[frame lsn ${frame.lsn} reset ${f.reset} ops ${f.ops.length}]`
 				// NULL (a new or drifted unit) is followed by a RESET, or by
@@ -240,6 +380,8 @@ export class Applier {
 				const pkCols = u.pk.map((i) => u.columns[i]!)
 				const values: SqlValue[] = []
 				const upsert = upsertSql(u)
+				const keep = kept.get(u)
+				const bound: SqlValue[] = []
 				for (const op of f.ops) {
 					rows++
 					if (op.kind === OP_PUT) {
@@ -253,7 +395,10 @@ export class Applier {
 						])[0]
 						if (prev) sum -= BigInt(prev[0] as string)
 						sum += h
-						db.exec(upsert, values)
+						if (keep) {
+							for (let i = 0; i < keep.length; i++) bound[i] = values[keep[i]!]!
+							db.exec(upsert, bound)
+						} else db.exec(upsert, values)
 						db.exec('INSERT OR REPLACE INTO _lsync_member VALUES (?, ?, ?, ?)', [
 							u.id,
 							u.table,
@@ -280,9 +425,22 @@ export class Applier {
 							)
 							continue
 						}
-						const sets = p.changed.map((i) => `${q(u.columns[i]!.name)} = ?`).join(', ')
+						const sets: string[] = []
+						const set: SqlValue[] = []
+						for (let i = 0; i < p.changed.length; i++) {
+							const c = p.changed[i]!
+							if (keep && !keep.includes(c)) continue
+							sets.push(`${q(u.columns[c]!.name)} = ?`)
+							set.push(p.values[i]!)
+						}
 						const where = u.pk.map((i) => `${q(u.columns[i]!.name)} = ?`).join(' AND ')
-						db.exec(`UPDATE ${q(u.table)} SET ${sets} WHERE ${where}`, [...p.values, ...pkv])
+						// Nothing to write when every changed column is one the
+						// local table lacks; the hash still follows the engine's.
+						if (sets.length)
+							db.exec(`UPDATE ${q(u.table)} SET ${sets.join(', ')} WHERE ${where}`, [
+								...set,
+								...pkv,
+							])
 						const h = memberHash(p.hash)
 						sum += h - BigInt(prev[0] as string)
 						db.exec('UPDATE _lsync_member SET hash = ? WHERE unit = ? AND pk = ?', [
@@ -344,12 +502,11 @@ const bulkUpserts = new WeakMap<UnitDesc, string>()
 function bulkUpsertSql(u: UnitDesc): string {
 	let s = bulkUpserts.get(u)
 	if (s) return s
-	const cols = u.columns.map((c: ColumnDesc) => q(c.name))
+	const stored = storedColumns(u)
+	const cols = stored.map((c) => q(c.name))
 	const pk = u.pk.map((i) => q(u.columns[i]!.name))
-	const set = u.columns
-		.filter((_, i) => !u.pk.includes(i))
-		.map((c) => `${q(c.name)} = excluded.${q(c.name)}`)
-	const sel = u.columns.map((_, i) => `json_extract(value, '$[${i}]')`)
+	const set = cols.filter((c) => !pk.includes(c)).map((c) => `${c} = excluded.${c}`)
+	const sel = stored.map((_, i) => `json_extract(value, '$[${i}]')`)
 	// `WHERE true` tells SQLite the ON CONFLICT is the upsert's, not a join's.
 	s = `INSERT INTO ${q(u.table)} (${cols.join(', ')}) SELECT ${sel.join(', ')} FROM json_each(?) WHERE true
 		ON CONFLICT (${pk.join(', ')}) ${set.length ? `DO UPDATE SET ${set.join(', ')}` : 'DO NOTHING'}`
@@ -367,11 +524,9 @@ const upserts = new WeakMap<UnitDesc, string>()
 function upsertSql(u: UnitDesc): string {
 	let s = upserts.get(u)
 	if (s) return s
-	const cols = u.columns.map((c: ColumnDesc) => q(c.name))
+	const cols = storedColumns(u).map((c) => q(c.name))
 	const pk = u.pk.map((i) => q(u.columns[i]!.name))
-	const set = u.columns
-		.filter((_, i) => !u.pk.includes(i))
-		.map((c) => `${q(c.name)} = excluded.${q(c.name)}`)
+	const set = cols.filter((c) => !pk.includes(c)).map((c) => `${c} = excluded.${c}`)
 	s = `INSERT INTO ${q(u.table)} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})
 		ON CONFLICT (${pk.join(', ')}) ${set.length ? `DO UPDATE SET ${set.join(', ')}` : 'DO NOTHING'}`
 	upserts.set(u, s)

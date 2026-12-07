@@ -45,6 +45,7 @@ func serve(args []string) error {
 		NoSnapCache:   off("LOCALSYNC_SNAP_CACHE"),
 		NoEqualSkip:   off("LOCALSYNC_EQUAL_SKIP"),
 		NoCompression: off("LOCALSYNC_WS_COMPRESSION"),
+		NoRouteIndex:  off("LOCALSYNC_ROUTE_INDEX"),
 		Verify:        os.Getenv("LOCALSYNC_VERIFY") != "",
 	})
 	if err != nil {

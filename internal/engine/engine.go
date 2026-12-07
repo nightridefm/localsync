@@ -46,6 +46,7 @@ type Config struct {
 	NoSnapCache   bool // LOCALSYNC_SNAP_CACHE: every join runs a snapshot query
 	NoEqualSkip   bool // LOCALSYNC_EQUAL_SKIP: resend units whose checksum matches
 	NoCompression bool // LOCALSYNC_WS_COMPRESSION: no permessage-deflate
+	NoRouteIndex  bool // LOCALSYNC_ROUTE_INDEX: every changed row visits every unit of the rules on its table
 	// Verify (LOCALSYNC_VERIFY=1): after every resolution, re-evaluate the
 	// unit and log any difference from its incremental state.
 	Verify bool
@@ -126,6 +127,9 @@ type epochState struct {
 	byDep   map[string][]depRef
 	units   map[string]*Unit
 	byRule  map[*rules.Analysis]map[*Unit]struct{}
+	// index: per rule, its units by parameter value (routeIndex); derived
+	// from byRule and the units' operands.
+	index map[*rules.Analysis]*routeIndex
 
 	start, head uint64
 	// headEnd is the end of the last routed commit record. A query whose
@@ -177,7 +181,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	e := &Engine{
 		cfg: cfg, pool: pool, clients: map[*Client]struct{}{}, budgets: map[string]*unitBudget{},
-		results: make(chan *query, 1024), work: make(chan job, 1024), requests: make(chan func(), 1024),
+		results: make(chan *query, 1024), work: make(chan job), requests: make(chan func(), 1024),
 	}
 	if err := e.setup(ctx); err != nil {
 		pool.Close()
@@ -448,6 +452,10 @@ func (e *Engine) route(t *repl.Txn) {
 		e.m.commitLag = time.Since(t.Time).Seconds()
 	}
 	touched := map[*Unit]struct{}{}
+	var big map[scanKey][]*Unit
+	if len(t.Changes) >= bigTxn && !e.cfg.NoRouteIndex {
+		big = map[scanKey][]*Unit{}
+	}
 	for _, c := range t.Changes {
 		if c.Rel == nil || c.Rel.Namespace != "public" {
 			continue
@@ -485,23 +493,9 @@ func (e *Engine) route(t *repl.Txn) {
 		// complete old row to tell.
 		update := c.Kind == 'U' && ch.old != nil && !ch.oldKeyOnly && ch.new != nil
 		for _, a := range e.byTable[tbl.Name] {
-			content := update && sameCols(ch.old, ch.new, a.RefCols[tbl.Name]) && !unknownIn(ch.unknown, a.RefCols[tbl.Name])
-			kc, keyed := ch, false
-			for u := range e.byRule[a] {
-				if !keyed {
-					kc.keyed(u)
-					keyed = true
-				}
-				if content {
-					u.contentChange(kc)
-				} else {
-					u.ownChange(kc)
-				}
-				// Only a unit this transaction gave ops has an entry to close.
-				if len(u.cur) > 0 {
-					touched[u] = struct{}{}
-				}
-			}
+			r := ownRoute{c: ch, touched: touched, big: big}
+			r.content = update && sameCols(ch.old, ch.new, a.RefCols[tbl.Name]) && !unknownIn(ch.unknown, a.RefCols[tbl.Name])
+			e.own(&r, a)
 		}
 		for _, d := range e.byDep[tbl.Name] {
 			if update && sameCols(ch.old, ch.new, d.a.RefCols[tbl.Name]) && !unknownIn(ch.unknown, d.a.RefCols[tbl.Name]) {
@@ -570,43 +564,116 @@ func (e *Engine) schedule() {
 	if e.roundBusy {
 		return
 	}
+	// What could run: the queries asked for (new units, snapshots for
+	// holds, retries), then every unit with restrictions pending.
+	var ready []*Unit
 	for _, u := range e.units {
 		if u.inflight || u.state == creating || len(u.pending) == 0 {
 			continue
 		}
-		q := &query{u: u}
-		for _, r := range u.pending {
-			if r.lsn > e.head {
-				break
-			}
-			q.restr = append(q.restr, r)
-			q.maxLSN = r.lsn
-			if r.full {
-				q.full = true
-			}
-		}
-		if q.full || !u.a.Fast && len(q.restr) > 64 {
-			q.full = true
-		}
-		if u.a.Fast {
-			// Fast units go pending on TRUNCATE and on fetches (a row entering with an unsent TOAST value). They buffer
-			// their own changes meanwhile, which only a whole-unit evaluation
-			// covers, so their queries are always full.
-			q.full = true
-		}
-		u.inflight = true
-		e.next = append(e.next, q)
+		ready = append(ready, u)
 	}
-	if len(e.next) == 0 {
+	if len(e.next)+len(ready) == 0 {
 		return
 	}
-	qs := e.next
+	by := make([]string, 0, len(e.next)+len(ready))
+	for _, q := range e.next {
+		by = append(by, q.u.by)
+	}
+	for _, u := range ready {
+		by = append(by, u.by)
+	}
+	qs := make([]*query, 0, len(by))
+	for _, i := range roundOrder(by) {
+		if i < len(e.next) {
+			qs = append(qs, e.next[i])
+		} else {
+			qs = append(qs, e.pendingQuery(ready[i-len(e.next)]))
+		}
+	}
 	e.next = nil
 	for _, q := range qs {
 		q.canon = !q.u.evaluable()
 	}
 	e.roundBusy = true
 	go e.runRound(context.Background(), qs)
+}
+
+// pendingQuery is the query that resolves u's pending restrictions.
+func (e *Engine) pendingQuery(u *Unit) *query {
+	q := &query{u: u}
+	for _, r := range u.pending {
+		if r.end() > e.head {
+			break
+		}
+		q.restr = append(q.restr, r)
+		q.maxLSN = r.end()
+		if r.full {
+			q.full = true
+		}
+	}
+	if q.full || !u.a.Fast && len(q.restr) > 64 {
+		q.full = true
+	}
+	if u.a.Fast {
+		// Fast units go pending on TRUNCATE and on fetches (a row entering with an unsent TOAST value). They buffer
+		// their own changes meanwhile, which only a whole-unit evaluation
+		// covers, so their queries are always full.
+		q.full = true
+	}
+	u.inflight = true
+	q.pend = true
+	return q
+}
+
+// roundTime is how long a round goes on starting queries; what it has not
+// started by then waits for the next round. Everything waits for a round
+// to end (its results, and the next round with whatever was asked
+// meanwhile), so a round must not last as long as one principal can make
+// it by queueing thousands of queries. Long enough that one client's units
+// still resolve together (docs/design.md section 6): hundreds of ordinary
+// queries.
+const roundTime = time.Second
+
+// roundOrder is the order a round starts its candidates in; by names the
+// principal each one's unit was created for. Principals take turns, those
+// with the least queued first, each with its earlier candidates first: a
+// round that runs out of time has started the same number for everyone
+// who had that many, and has finished those who asked for little.
+func roundOrder(by []string) []int {
+	groups := map[string][]int{}
+	var subs []string
+	for i, sub := range by {
+		if groups[sub] == nil {
+			subs = append(subs, sub)
+		}
+		groups[sub] = append(groups[sub], i)
+	}
+	sort.SliceStable(subs, func(i, j int) bool { return len(groups[subs[i]]) < len(groups[subs[j]]) })
+	order := make([]int, 0, len(by))
+	for k := 0; len(subs) > 0; k++ {
+		// Sorted by length: those with nothing left are at the front.
+		for len(subs) > 0 && k >= len(groups[subs[0]]) {
+			subs = subs[1:]
+		}
+		for _, sub := range subs {
+			order = append(order, groups[sub][k])
+		}
+	}
+	return order
+}
+
+// requeue takes back a query its round did not start.
+func (e *Engine) requeue(q *query) {
+	if e.units[q.u.key] != q.u {
+		return // dropped meanwhile
+	}
+	if q.pend {
+		// Made again from what is pending by then.
+		q.u.inflight = false
+		return
+	}
+	e.next = append(e.next, q)
 }
 
 type job struct {
@@ -616,9 +683,16 @@ type job struct {
 }
 
 // runRound runs queries in one snapshot: a leader transaction exports it
-// and every worker imports it, so all results share S, lsnS and B.
+// and every worker imports it, so all results share S, lsnS and B. It
+// starts them in order for roundTime; the rest go back (requeue).
 func (e *Engine) runRound(ctx context.Context, qs []*query) {
-	defer e.Do(func() { e.roundBusy = false })
+	var unrun []*query
+	defer e.Do(func() {
+		for _, q := range unrun {
+			e.requeue(q)
+		}
+		e.roundBusy = false
+	})
 	finish := func() {
 		for _, q := range qs {
 			e.results <- q
@@ -645,7 +719,13 @@ func (e *Engine) runRound(ctx context.Context, qs []*query) {
 			return err
 		}
 		var wg sync.WaitGroup
-		for _, q := range qs {
+		until := time.Now().Add(roundTime)
+		for i, q := range qs {
+			// Sending waits for a free worker, so this is where time passes.
+			if i > 0 && time.Now().After(until) {
+				qs, unrun = qs[:i], qs[i:]
+				break
+			}
 			q.snap, q.lsnS = sn, l
 			wg.Add(1)
 			e.work <- job{q: q, snapID: id, done: wg.Done}
@@ -663,9 +743,9 @@ func (e *Engine) runRound(ctx context.Context, qs []*query) {
 	finish()
 }
 
-func (e *Engine) createUnit(a *rules.Analysis, params []string, key string) *Unit {
+func (e *Engine) createUnit(a *rules.Analysis, params []string, key, by string) *Unit {
 	e.nextRef++
-	u := &Unit{key: key, ref: e.nextRef, a: a, params: params, members: map[string][]uint64{}, regHead: e.head}
+	u := &Unit{key: key, ref: e.nextRef, a: a, params: params, by: by, members: map[string][]uint64{}, regHead: e.head}
 	u.proj = newProjection(a.Table, a.Columns)
 	u.qproj = queryProjection(u.proj)
 	e.units[key] = u
@@ -673,6 +753,7 @@ func (e *Engine) createUnit(a *rules.Analysis, params []string, key string) *Uni
 		e.byRule[a] = map[*Unit]struct{}{}
 	}
 	e.byRule[a][u] = struct{}{}
+	e.indexAdd(u)
 	u.inflight = true
 	e.next = append(e.next, &query{u: u, full: true})
 	return u
@@ -681,6 +762,7 @@ func (e *Engine) createUnit(a *rules.Analysis, params []string, key string) *Uni
 func (e *Engine) dropUnit(u *Unit) {
 	delete(e.units, u.key)
 	delete(e.byRule[u.a], u)
+	e.indexDrop(u)
 }
 
 // boundary computes B for a query whose snapshot was taken at lsnS, once
@@ -738,8 +820,10 @@ func (e *Engine) resolve(q *query) {
 		e.failed(q)
 		return
 	}
-	if u.vals == nil {
+	if u.vals == nil && q.vals != nil {
+		e.indexDrop(u)
 		u.vals = q.vals
+		e.indexAdd(u)
 	}
 	u.failures, u.err = 0, ""
 	b, regular := e.boundary(q)
@@ -758,7 +842,7 @@ func (e *Engine) resolve(q *query) {
 			if r.lsn > b {
 				break
 			}
-			if r.lsn > q.maxLSN {
+			if r.end() > q.maxLSN {
 				// Committed before B but not included in the restriction:
 				// re-evaluate the whole unit, which covers everything up to
 				// its own boundary and therefore always resolves.
@@ -899,11 +983,7 @@ func (e *Engine) apply(q *query, b uint64) {
 	} else {
 		u.commitResolution(gapFrom, b)
 	}
-	i := 0
-	for i < len(u.pending) && u.pending[i].lsn <= b {
-		i++
-	}
-	u.pending = u.pending[i:]
+	u.resolved(b)
 	u.inflight = false
 	if len(u.pending) == 0 {
 		buf := u.buffered

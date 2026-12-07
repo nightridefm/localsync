@@ -578,6 +578,90 @@ export const catalogue: Scenario[] = [
 		},
 	},
 	{
+		id: '12c',
+		title:
+			'client a release behind: a column its table lacks is skipped, and filled in once the table has it',
+		async run(ctx) {
+			const table = `ddl_probe_${randomUUID().slice(0, 8)}`
+			await ctx.db.query(`CREATE TABLE ${table} (id uuid PRIMARY KEY, label text)`)
+			try {
+				await ctx.db.query(
+					`INSERT INTO ${table} VALUES (gen_random_uuid(), 'a'), (gen_random_uuid(), 'b')`
+				)
+				// The client's tables are made from the catalog as it is here;
+				// the engine starts after the column is added.
+				await ctx.refreshCatalog()
+				await ctx.db.query(`ALTER TABLE ${table} ADD COLUMN extra text DEFAULT 'x'`)
+				ctx.addRule({ name: 'probe', sql: `SELECT * FROM ${table}`, public: true })
+				const c = await ctx.connect(ctx.principal(), ['probe'])
+				await ctx.converge(c)
+				// The missing column alone, with a known one, in a new row.
+				await ctx.write(`UPDATE ${table} SET extra = 'y' WHERE label = 'a'`)
+				await ctx.write(`UPDATE ${table} SET label = 'changed', extra = 'z' WHERE label = 'b'`)
+				await ctx.write(`INSERT INTO ${table} VALUES (gen_random_uuid(), 'c', 'w')`)
+				const behind = await ctx.converge(c)
+				if (c.client.errors().length)
+					throw new Fail(`client errors while behind: ${c.client.errors().join(' | ')}`)
+				// The app updates: its table gains the column. The rows it
+				// holds must get their values, though nothing changed upstream.
+				c.client.replica.db.exec(`ALTER TABLE ${table} ADD COLUMN extra TEXT`)
+				await c.client.disconnect()
+				await c.client.reconnect()
+				const want = JSON.stringify(
+					(await ctx.db.query(`SELECT id::text AS id, extra FROM ${table} ORDER BY id`)).map(
+						(r) => [r.id, r.extra]
+					)
+				)
+				const start = Date.now()
+				for (;;) {
+					const got = JSON.stringify(
+						c.client.replica.db.selectArrays(`SELECT id, extra FROM ${table} ORDER BY id`)
+					)
+					if (got === want) break
+					if (Date.now() - start > 10_000)
+						throw new Fail(`column added to the client's table not filled in: ${got} != ${want}`)
+					await sleep(20)
+				}
+				return `behind: ${behind}ms; filled in ${Date.now() - start}ms after the table gained the column`
+			} finally {
+				await ctx.db.query(`DROP TABLE ${table}`)
+			}
+		},
+	},
+	{
+		id: '12d',
+		title: 'a table the client does not have: that want is refused for good, the others sync',
+		async run(ctx) {
+			// Not in the catalog the client's tables are made from.
+			const table = `ddl_probe_${randomUUID().slice(0, 8)}`
+			await ctx.db.query(`CREATE TABLE ${table} (id uuid PRIMARY KEY, label text)`)
+			try {
+				await ctx.db.query(`INSERT INTO ${table} VALUES (gen_random_uuid(), 'a')`)
+				ctx.addRule({ name: 'probe', sql: `SELECT * FROM ${table}`, public: true })
+				await ctx.write(async (q) => tags(q, []))
+				const c = await ctx.connect(ctx.principal(), ['tags'], [{ rule: 'probe' }])
+				await ctx.converge(c)
+				const start = Date.now()
+				const refused = () => c.client.failedWants().find((f) => f.rule === 'probe')
+				while (!refused() || !c.client.caughtUp()) {
+					if (Date.now() - start > 10_000)
+						throw new Fail(`want not reported (caught up: ${c.client.caughtUp()})`)
+					await sleep(20)
+				}
+				if (!refused()!.permanent) throw new Fail('reported as failing for now, not for good')
+				// Changes to the other want keep flowing, and so do changes to
+				// the table the client cannot store.
+				await ctx.write(`INSERT INTO ${table} VALUES (gen_random_uuid(), 'b')`)
+				await ctx.write(`INSERT INTO tag VALUES (gen_random_uuid(), 'after')`)
+				const ms = await ctx.converge(c)
+				if (!c.client.caughtUp()) throw new Fail('no longer caught up')
+				return `refused for good (${refused()!.error}); others live, ${ms}ms`
+			} finally {
+				await ctx.db.query(`DROP TABLE ${table}`)
+			}
+		},
+	},
+	{
 		id: '13',
 		title: 'read-your-writes: client can tell when a write is reflected',
 		async run(ctx) {
