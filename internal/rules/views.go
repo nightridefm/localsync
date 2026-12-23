@@ -60,6 +60,8 @@ func checkRelations(sel *pg.SelectStmt, cat *catalog.Catalog) error {
 			err = reject("%s.%s: only tables in public can be synced", rv.Schemaname, rv.Relname)
 		} else if _, ok := cat.Table(rv.Relname); !ok {
 			err = reject("unknown table %s (views expand; other relations, CTEs inside subqueries and other schemas are not supported)", rv.Relname)
+		} else if t, _ := cat.Table(rv.Relname); t.Children {
+			err = reject("%s is partitioned or has child tables: its rows change under the child tables' names, so live changes would be missed", rv.Relname)
 		}
 	})
 	return err

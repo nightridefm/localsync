@@ -34,6 +34,8 @@ export interface Adapter {
 	readonly name: string
 	connect(principal: Principal, bounds: Bound[], catalog: Catalog): Promise<Client>
 	restartServer(): Promise<void>
+	/** Starts another server on the same database with these rules; returns its stop. */
+	startSecond(rules: import('./rules.ts').Rule[]): Promise<() => Promise<void>>
 	/** LIKE pattern of the replication slots the engine streams from. */
 	readonly replicationSlots: string
 	/** Make every existing client cursor too old to resume from. */

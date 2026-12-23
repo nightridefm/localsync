@@ -25,7 +25,7 @@ type Relation struct {
 
 type Change struct {
 	Rel  *Relation
-	Kind byte // 'I', 'U', 'D'
+	Kind byte // 'I', 'U', 'D', or 'T': the relation was truncated
 	// Old and New in the relation's column order; a nil value is NULL.
 	// Old is only present with REPLICA IDENTITY FULL (or a key change).
 	Old, New [][]byte
@@ -37,16 +37,16 @@ type Change struct {
 }
 
 type Txn struct {
-	Xid       uint32
-	Commit    uint64    // commit LSN
-	End       uint64    // end of the commit record
-	Time      time.Time // commit time (Postgres's clock)
-	Changes   []Change
-	Truncates []*Relation
+	Xid     uint32
+	Commit  uint64    // commit LSN
+	End     uint64    // end of the commit record
+	Time    time.Time // commit time (Postgres's clock)
+	Changes []Change  // in the order they were made
 }
 
 type Stream struct {
-	conn *pgconn.PgConn
+	conn   *pgconn.PgConn
+	cancel context.CancelFunc
 	// Txns delivers committed transactions in commit order. It is closed
 	// when the stream fails; Err then reports why.
 	Txns  chan *Txn
@@ -55,6 +55,9 @@ type Stream struct {
 }
 
 func (s *Stream) Err() error { return s.err }
+
+// Stop ends the stream; Txns closes once what is running has stopped.
+func (s *Stream) Stop() { s.cancel() }
 
 // Open connects with replication=database, creates the temporary slot and
 // starts streaming the publication.
@@ -88,7 +91,8 @@ func Open(ctx context.Context, connString, slot, publication string) (*Stream, e
 		_ = conn.Close(ctx)
 		return nil, fmt.Errorf("start replication: %w", err)
 	}
-	s := &Stream{conn: conn, Txns: make(chan *Txn, 64), Start: uint64(start)}
+	ctx, cancel := context.WithCancel(ctx)
+	s := &Stream{conn: conn, cancel: cancel, Txns: make(chan *Txn, 64), Start: uint64(start)}
 	// #nosec G118 -- run closes the connection with context.Background on purpose: ctx may be done by then.
 	go s.run(ctx)
 	return s, nil
@@ -96,6 +100,7 @@ func Open(ctx context.Context, connString, slot, publication string) (*Stream, e
 
 func (s *Stream) run(ctx context.Context) {
 	defer close(s.Txns)
+	defer s.cancel()
 	defer s.conn.Close(context.Background())
 	rels := map[uint32]*Relation{}
 	var cur *Txn
@@ -177,7 +182,7 @@ func (s *Stream) run(ctx context.Context) {
 				cur.Changes = append(cur.Changes, Change{Rel: rels[m.RelationID], Kind: 'D', Old: old, OldKeyOnly: m.OldTupleType == 'K'})
 			case *pglogrepl.TruncateMessage:
 				for _, id := range m.RelationIDs {
-					cur.Truncates = append(cur.Truncates, rels[id])
+					cur.Changes = append(cur.Changes, Change{Rel: rels[id], Kind: 'T'})
 				}
 			case *pglogrepl.CommitMessage:
 				if cur == nil {

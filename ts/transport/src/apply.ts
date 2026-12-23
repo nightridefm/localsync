@@ -260,12 +260,7 @@ export class Applier {
 	 * move-ins into a unit that already holds rows. Returns the checksum
 	 * delta (the unit's members before are read per chunk, in one query).
 	 */
-	private bulkPut(
-		db: Db,
-		u: UnitDesc,
-		ops: Op[],
-		orphans: Map<string, SqlValue[]> | undefined
-	): bigint {
+	private bulkPut(db: Db, u: UnitDesc, ops: Op[], orphans: Set<string> | undefined): bigint {
 		const sql = bulkUpsertSql(u)
 		const keep = kept.get(u)
 		// Per key, the last row wins (the upserts apply in order) and the
@@ -318,13 +313,13 @@ export class Applier {
 		let rows = 0
 		db.exec('BEGIN')
 		try {
-			// Rows that lost a membership in this frame; deleted at the end if
-			// no unit holds them any more.
-			const orphans = new Map<string, Map<string, SqlValue[]>>()
-			const orphan = (u: { table: string }, key: string, values: SqlValue[]) => {
-				let m = orphans.get(u.table)
-				if (!m) orphans.set(u.table, (m = new Map()))
-				m.set(key, values)
+			// Keys of rows that lost a membership in this frame, per table;
+			// deleted at the end if no unit holds them any more.
+			const orphans = new Map<string, Set<string>>()
+			const orphan = (table: string, key: string) => {
+				let m = orphans.get(table)
+				if (!m) orphans.set(table, (m = new Set()))
+				m.add(key)
 			}
 			// The first frame after a units message drops every unit held but
 			// no longer wanted (or served), atomically with that frame. The
@@ -342,7 +337,7 @@ export class Applier {
 					if (has === undefined) keyed.set(table, (has = this.keyed(db, table)))
 					if (has) {
 						for (const [pk] of db.all('SELECT pk FROM _lsync_member WHERE unit = ?', [id!]))
-							orphan({ table }, pk as string, JSON.parse(pk as string) as SqlValue[])
+							orphan(table, pk as string)
 						tables.add(table)
 					}
 					db.exec('DELETE FROM _lsync_member WHERE unit = ?', [id!])
@@ -365,7 +360,7 @@ export class Applier {
 				)
 				if (f.reset) {
 					for (const [pk] of db.all('SELECT pk FROM _lsync_member WHERE unit = ?', [u.id]))
-						orphan(u, pk as string, JSON.parse(pk as string) as SqlValue[])
+						orphan(u.table, pk as string)
 					db.exec('DELETE FROM _lsync_member WHERE unit = ?', [u.id])
 					sum = 0n
 				}
@@ -460,7 +455,7 @@ export class Applier {
 							sum -= BigInt(prev[0] as string)
 							db.exec('DELETE FROM _lsync_member WHERE unit = ? AND pk = ?', [u.id, key])
 						}
-						orphan(u, key, pkv)
+						orphan(u.table, key)
 					}
 				}
 				this.finishUnit(db, u, BigInt.asUintN(64, sum), f.checksum, drift, !f.continues)
@@ -469,8 +464,17 @@ export class Applier {
 				const known = db.all('SELECT pk_cols FROM _lsync_table WHERE tbl = ?', [table])[0]
 				if (!known) throw new Error(`no primary key known for table ${table}`)
 				const pkNames = JSON.parse(String(known[0])) as string[]
+				const bulk: string[] = []
 				const del = `DELETE FROM ${q(table)} WHERE ${pkNames.map((n) => `${q(n)} = ?`).join(' AND ')}`
-				for (const [key, pkv] of keys) {
+				for (const key of keys) {
+					const pkv = JSON.parse(key) as SqlValue[]
+					// Few are quicker row by row. A key that SQLite's JSON may
+					// not read back exactly goes that way too: a row the bulk
+					// delete missed would stay.
+					if (keys.size >= BULK_MIN && pkv.every(exactInJson)) {
+						bulk.push(key)
+						continue
+					}
 					if (
 						db.all('SELECT 1 FROM _lsync_member WHERE tbl = ? AND pk = ? LIMIT 1', [table, key])
 							.length
@@ -478,6 +482,9 @@ export class Applier {
 						continue
 					db.exec(del, pkv)
 				}
+				const bulkDel = bulk.length ? bulkDeleteSql(table, pkNames) : ''
+				for (let i = 0; i < bulk.length; i += BULK_CHUNK)
+					db.exec(bulkDel, [JSON.stringify(bulk.slice(i, i + BULK_CHUNK)), table])
 			}
 			db.exec(`INSERT OR REPLACE INTO _lsync_state VALUES ('cursor', ?), ('epoch', ?)`, [
 				String(frame.lsn),
@@ -514,9 +521,30 @@ function bulkUpsertSql(u: UnitDesc): string {
 	return s
 }
 
-/** JSON-safe PK value (bigints as strings), so keys are stable text. */
+/**
+ * Deletes the rows with these keys (a JSON array of _lsync_member.pk) that no
+ * unit holds. Column affinity turns the keys' values back, as in the bulk
+ * upsert.
+ */
+function bulkDeleteSql(table: string, pk: string[]): string {
+	const key = pk.map((_, i) => `json_extract(k.value, '$[${i}]')`).join(', ')
+	return `DELETE FROM ${q(table)} WHERE (${pk.map(q).join(', ')}) IN (
+		SELECT ${key} FROM json_each(?) k
+		WHERE NOT EXISTS (SELECT 1 FROM _lsync_member m WHERE m.tbl = ? AND m.pk = k.value))`
+}
+
+function exactInJson(v: SqlValue): boolean {
+	return typeof v !== 'number' || Number.isSafeInteger(v)
+}
+
+/**
+ * A value JSON can carry, as text where it has no number for it: bigints,
+ * and infinities (a REAL column reads 9e999 as one). Keys are stable text.
+ */
 function jsonable(v: SqlValue): string | number | null {
-	return typeof v === 'bigint' ? v.toString() : v
+	if (typeof v === 'bigint') return v.toString()
+	if (v === Infinity) return '9e999'
+	return v === -Infinity ? '-9e999' : v
 }
 
 const upserts = new WeakMap<UnitDesc, string>()

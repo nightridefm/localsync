@@ -230,9 +230,13 @@ inside a subquery) is refused at load, so `engine plan` catches what
 Every function must be `IMMUTABLE`, and SQL value functions
 (`CURRENT_TIMESTAMP`) are rejected: anything else (`now()`, `random()`,
 `current_setting()`, sequences, a user function reading another table)
-can change visibility without WAL. Virtual generated columns (Postgres
-18's default kind) are never replicated, so rules must not filter on
-them.
+can change visibility without WAL.
+
+What Postgres does not replicate as the rule sees it is refused too:
+virtual generated columns (Postgres 18's default kind; stored ones are
+fine), read by a filter or in the output, `*` included; and partitioned
+tables or parents of other tables, whose rows change under the child
+tables' names.
 
 ### 3.5 `engine plan`
 
@@ -261,7 +265,8 @@ changed row to the units it can affect and a restriction per unit:
 | --- | --- |
 | row of the rule's own table | `pk = ANY(changed pks)` |
 | row of a table inside a monotone chain (`IN`, `EXISTS`, equi-join) | the **delta query**: the chain with the changed row's values substituted, e.g. `id IN (SELECT document_id FROM document_team WHERE team_id = $changed)` |
-| row of a table under a non-monotone node (`NOT IN`, `NOT EXISTS`, aggregates, `LIMIT`) | `TRUE` (re-evaluate the unit) |
+| row of the table a `NOT IN` lists | the delta query, plus the rows whose tested column is NULL (`NULL NOT IN` nothing is TRUE); `TRUE` when the listed value is NULL |
+| row of a table further below a `NOT IN`, or under aggregates or `LIMIT` | `TRUE` (re-evaluate the unit) |
 | anything analysis does not understand | `TRUE` |
 
 Which units are affected comes from the same substitution: a change to
@@ -345,7 +350,9 @@ so an update that changes none of them cannot change any unit's
 membership: on the rule's table it becomes a direct `PUT` for members, on
 a table inside its subqueries it is skipped. Analysis records these
 columns per table (`RefCols`, an over-approximation by name, which is
-always safe).
+always safe): column references, the columns of `JOIN ... USING`, and what
+a `LIMIT` sorts by. Whatever reads columns without naming them (`NATURAL
+JOIN`, a star, a whole row) counts as reading all of them.
 
 The order of rows inside a transaction never matters: restricted queries
 run after the whole transaction has been routed, at a snapshot that
@@ -443,7 +450,9 @@ the load on Postgres.
   move-in 36 ms after the grant; the rest was the client applying it,
   which the bulk apply path (section 10.2) brought down to 215 ms.
 - **Failing units hold no one back.** A query that fails (a rule that
-  errors for some parameters, a gate Postgres refuses) is retried as a
+  errors for some parameters, a gate Postgres refuses, a value that does
+  not fit its column's kind since a migration changed its type: the row is
+  never skipped) is retried as a
   whole-unit evaluation with backoff (250 ms doubling to 30 s), the unit
   staying in flight meanwhile so nothing else queries it. The first
   failure is retried silently; from the second, every hold on the unit
@@ -650,11 +659,18 @@ row      = null bitmap, value*             positional, the unit's columns
 
 Integers are LEB128 varints. Values are typed by the unit's column
 descriptor, never self-describing: zigzag varints, `bool` in the bitmap,
-`uuid` 16 bytes, `timestamptz` int64 µs, `date` as its text form
-(`2026-07-03`), `float8` 8 bytes, `numeric` as text, `text`/`bytea`
+`uuid` 16 bytes, `timestamptz` int64 µs since 1970, `date` as its text
+form (`2026-07-03`), `float8` 8 bytes, `numeric` as text, `text`/`bytea`
 length-prefixed, `json`/`jsonb` as text, arrays as count and elements,
 anything else (PostGIS `geometry`, pgvector `halfvec`) as its text form
 unless projected away.
+
+SQLite has infinities but no NaN: a `NaN` in Postgres is NULL on the client.
+
+Timestamps cover the whole range Postgres stores, 4713 BC to 294276. The
+client stores ISO text in ms, with a signed six-digit year outside 0 to
+9999 as `Date` writes it (`-000043-...` is 44 BC); that text does not sort
+by time across those bounds. `Date` itself ends at the year 275760.
 
 `PATCH` carries only the columns whose hash changed, plus the new row
 hash, so the client needs no row bytes to verify it. A one-int update of
@@ -783,6 +799,9 @@ CREATE TABLE _lsync_table (tbl TEXT PRIMARY KEY, pk_cols TEXT NOT NULL, cols TEX
   unit not in it, inside that frame's transaction.
 - Long runs of `PUT`s (snapshots, big move-ins) take a set-based path
   that reads the previous member hashes per chunk: 20,000 rows in 215 ms.
+  So does deleting the rows a dropped unit leaves behind: 20,000 in about
+  100 ms. Fractional keys are deleted one by one, because SQLite's JSON
+  may read one back a digit off, and a row missed there would stay.
 - Row hashes and unit checksums are unsigned 64-bit and stored as
   decimal text, because sqlite-wasm reads `INTEGER` columns into JS
   numbers. Every fragment carries the unit checksum after it; a mismatch
@@ -882,8 +901,30 @@ Postgres 18 only.
   replication connection means a cache-cold restart, inside the process
   (section 8), and clients reconcile.
 - **Publication** `localsync`, `FOR TABLE` exactly the tables rules
-  reference, no row filters or column lists. It coexists with other
-  publications.
+  reference, no row filters or column lists, stored generated columns
+  included. It coexists with other publications. Engines on one database
+  share it: one that starts while another streams (a rolling deploy) only
+  adds tables, since removing one would silently stop the other's changes.
+  The next engine to start alone removes what no rule reads. An advisory
+  lock orders engines that start together.
+- **Migrations** can run under a live engine. Columns are matched by name
+  each time Postgres describes a table anew, so a replaced column is never
+  sent as the old one. A dropped column's values are unknown, not NULL:
+  rules that read it fail and are reported (section 7) until the engine
+  restarts with rules that do not. A new column is synced from the next
+  start. So is a new definition of a view or a function that a rule uses:
+  Postgres sends no change for one, and rows already synced stay as they
+  were. Restart the engine with the migration that redefines it.
+- **Replaced tables.** The stream follows a table's identity, not its name:
+  one dropped and created again, or swapped by renaming, would stop
+  sending changes without a word. The engine checks every second that the
+  tables its rules read are still the ones of that name, and published.
+  When they are not it starts over in place, as after a lost stream, and
+  clients reconcile by checksum.
+- **A rule that no longer loads** (its table was dropped) stops an engine
+  from starting, but not one that is running: starting over in place, it
+  serves the other rules and refuses that one's wants with the reason. It
+  tries such rules again every second, and starts over when one loads.
 - **`REPLICA IDENTITY FULL`** only where old values are read: tables
   inside some rule's subqueries (restriction values, column pruning). A
   rule's own table keeps its identity, because units keep per-column
@@ -927,6 +968,14 @@ joining, switching projects and leaving, and with `--faults` engine kills
 and walsender kills. Every client's state is checked against the oracle
 at checkpoints and after quiesce. `parallel` runs many seeds at once, each
 with its own database and engine.
+
+**Random rules** (`sim/src/rules.ts`). Rules drawn from a grammar of what
+the engine accepts (nested `IN`, `NOT IN` and `EXISTS`, joins, aggregates,
+`LIMIT`, a view) over tiny tables full of NULLs, against random writes:
+single and concurrent transactions, savepoints, rollbacks, `TRUNCATE`,
+children deleted before their parent, a table replaced. After every step
+every client is compared with its rule run in Postgres. The other suites
+use rules someone thought of; this one covers their combinations.
 
 **Model checking** (`tla/`). TLA+ models of the concurrent mechanisms,
 checked by TLC over every ordering of a small instance, each guard with a

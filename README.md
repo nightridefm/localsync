@@ -93,8 +93,7 @@ never pins WAL, and there are no checkpoints or disk logs to manage.
 You need Postgres 18 with `wal_level=logical`. The engine connects as a
 role with `REPLICATION` that owns the synced tables. At startup it:
 
-- creates the `localsync` publication for exactly the tables your rules
-  read;
+- creates the `localsync` publication for the tables your rules read;
 - sets `REPLICA IDENTITY FULL` where it needs the old row values;
 - creates a one-row `sync.fence` table.
 
@@ -135,8 +134,9 @@ groups:
 
 A rule is one SQL `SELECT` returning rows of one table with its primary
 key. Filters can use subqueries, `EXISTS`, `NOT IN`, gates and views over
-any tables. Aggregates, computed columns and functions that are not
-`IMMUTABLE` are refused at load. Every rule must say who may want it
+any tables. Aggregates, computed columns, functions that are not
+`IMMUTABLE`, virtual generated columns and partitioned tables are refused
+at load. Every rule must say who may want it
 (`$sub`, `claims` or `public`), or it fails to load.
 
 `engine plan` prints each rule's access, evaluation strategy and
@@ -238,7 +238,8 @@ SQL run directly in Postgres.
 
 | | What it does |
 | --- | --- |
-| Capability harness | 34 scenarios, each comparing client state with the oracle ([`docs/capability-matrix.md`](docs/capability-matrix.md)) |
+| Capability harness | 46 scenarios, each comparing client state with the oracle ([`docs/capability-matrix.md`](docs/capability-matrix.md)) |
+| Random rules | rules drawn from a grammar against random and concurrent writes, every client compared with Postgres after every step |
 | Smash simulation | randomised workloads, many clients and subscription churn, with engine and walsender kills |
 | Browser smoke | real localdb in headless Chrome over OPFS and workers |
 | Hostile suite | leak attempts with hostile parameters, bad tokens, malformed frames, connection and unit exhaustion, repeated whole fetches, a bulk write meeting units that wait, a locked table, connections that stop reading |
@@ -291,6 +292,8 @@ pnpm harness bench | bench:dense | bench:fanout | bench:deflate | bench:movein [
 pnpm harness hostile
 pnpm sim smash [--seed N] [--faults]
 pnpm sim parallel --jobs 5 --seeds 100-119 --faults
+pnpm sim rules [--seed N] [--rules 60] [--steps 400]
+pnpm sim parallel --rules --jobs 5 --seeds 1-20
 pnpm browser smoke
 pnpm browser collab [--seconds 60]
 scripts/security.sh          # FUZZTIME=20s, SKIP_FUZZ=1
@@ -298,7 +301,7 @@ go test ./internal/engine -run '^$' -bench Route -benchmem   # routing vs units 
 tla/run.sh frontier          # TLA+ model check (Docker)
 ```
 
-The harness, `smash` and the browser runs share the compose `localsync`
+The harness, `smash`, `rules` and the browser runs share the compose `localsync`
 database and truncate its fixture, so run them one at a time. `parallel`
 gives each job its own database and engine, so it can run beside them.
 The harness and the browser runs use localdb's real code from a sibling

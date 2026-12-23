@@ -83,6 +83,18 @@ type depRef struct {
 	occ *rules.Occurrence
 }
 
+// relCols maps a relation's columns to the catalog's (-1: not in it).
+type relCols struct {
+	// rel is the description this was made for. Postgres sends a new one
+	// after any change to the table, even one that keeps the column count.
+	rel *repl.Relation
+	idx []int
+	// gone marks catalog columns the relation no longer has (nil: none).
+	// Their values are unknown, not NULL: a rule that filters on one must
+	// ask Postgres, which refuses, rather than read `gone IS NULL` as TRUE.
+	gone []bool
+}
+
 type txnRec struct {
 	xid uint32
 	lsn uint64
@@ -106,6 +118,9 @@ type Engine struct {
 	roundBusy bool
 	stats     *stats
 	restarts  int // in-process restarts after a lost replication stream
+	// watching: a table check is running; watchedAt: when the last ended.
+	watching  bool
+	watchedAt time.Time
 	// m is for /metrics: monotonic across in-process restarts (stats is
 	// per epoch). Loop-owned, except the atomics the writers add to.
 	m       metrics
@@ -114,9 +129,14 @@ type Engine struct {
 }
 
 type epochState struct {
-	epoch  string // random id per slot; clients' haves name it
-	stream *repl.Stream
-	cat    *catalog.Catalog
+	// tables are the tables the rules read, as they were at the start.
+	tables map[string]uint32
+	// unloaded are the rules that did not load after an in-process restart,
+	// and why (watchTables tries them again).
+	unloaded map[string]string
+	epoch    string // random id per slot; clients' haves name it
+	stream   *repl.Stream
+	cat      *catalog.Catalog
 
 	analyses map[string]*rules.Analysis
 	// splits: wantable rules served as a body unit plus gate units
@@ -139,8 +159,10 @@ type epochState struct {
 	ring    []txnRec
 	// ringXid indexes ring commits by (32-bit) xid, for boundary().
 	ringXid map[uint32]uint64
-	// relMap caches relation column order -> catalog column index.
-	relMap map[uint32][]int
+	// lastXid is the newest xid among them (xids wrap around).
+	lastXid uint32
+	// relMap caches, per relation, its column order -> catalog column index.
+	relMap map[uint32]relCols
 
 	// next collects queries for the next snapshot round; one round runs at
 	// a time and every query in it shares one exported snapshot, so units
@@ -199,7 +221,7 @@ func (e *Engine) setup(ctx context.Context) error {
 	e.epochState = epochState{
 		epoch: hex.EncodeToString(b[:]),
 		units: map[string]*Unit{}, byRule: map[*rules.Analysis]map[*Unit]struct{}{},
-		relMap: map[uint32][]int{}, ringXid: map[uint32]uint64{},
+		relMap: map[uint32]relCols{}, ringXid: map[uint32]uint64{},
 	}
 	if _, err := e.pool.Exec(ctx, `
 		CREATE SCHEMA IF NOT EXISTS sync;
@@ -213,6 +235,7 @@ func (e *Engine) setup(ctx context.Context) error {
 	}
 	e.cat = cat
 	e.analyses = map[string]*rules.Analysis{}
+	e.unloaded = map[string]string{}
 	e.byTable = map[string][]*rules.Analysis{}
 	e.byDep = map[string][]depRef{}
 	e.splits = map[*rules.Analysis]*splitRule{}
@@ -229,8 +252,15 @@ func (e *Engine) setup(ctx context.Context) error {
 	}
 	for _, r := range e.cfg.Rules {
 		a, err := rules.Analyze(r, cat)
-		if err != nil {
+		if err != nil && e.restarts == 0 {
 			return fmt.Errorf("rule %s: %w", r.Name, err)
+		}
+		if err != nil {
+			// Under a running engine the database changed (a table dropped):
+			// that is no reason to stop serving the other rules.
+			slog.Error("rule does not load any more; its wants are refused", "rule", r.Name, "err", err)
+			e.unloaded[r.Name] = err.Error()
+			continue
 		}
 		e.analyses[r.Name] = a
 		// A split rule is served by its body and gate units only; its own
@@ -247,10 +277,6 @@ func (e *Engine) setup(ctx context.Context) error {
 			register(g.a)
 		}
 		slog.Info("rule", "name", r.Name, "table", a.Table.Name, "tier", sr.body.Tier, "fast", sr.body.Fast, "deps", a.Deps, "gates", len(sr.gates))
-	}
-	names := []string{"sync.fence"}
-	for t := range tables {
-		names = append(names, rules.Ident(t))
 	}
 	// REPLICA IDENTITY FULL only where old values are read: tables inside
 	// some rule's subqueries (restriction values, column pruning). A rule's
@@ -269,27 +295,85 @@ func (e *Engine) setup(ctx context.Context) error {
 			return fmt.Errorf("replica identity %s: %w", t, err)
 		}
 	}
-	sort.Strings(names)
-	var exists bool
-	if err := e.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", e.cfg.Publication).Scan(&exists); err != nil {
-		return err
+	e.tables = map[string]uint32{}
+	for t := range tables {
+		if tbl, ok := cat.Table(t); ok {
+			e.tables[t] = tbl.OID
+		}
 	}
-	verb := "CREATE PUBLICATION " + rules.Ident(e.cfg.Publication) + " FOR TABLE "
-	if exists {
-		verb = "ALTER PUBLICATION " + rules.Ident(e.cfg.Publication) + " SET TABLE "
-	}
-	if _, err := e.pool.Exec(ctx, verb+strings.Join(names, ", ")); err != nil {
-		return fmt.Errorf("publication: %w", err)
-	}
-	slot := "localsync_" + e.epoch
-	e.stream, err = repl.Open(ctx, e.cfg.PG, slot, e.cfg.Publication)
-	if err != nil {
+	if err := e.openStream(ctx, tables); err != nil {
 		return err
 	}
 	e.start = e.stream.Start
 	e.head = e.stream.Start
 	e.headEnd = e.stream.Start
 	return nil
+}
+
+// openStream publishes tables and opens the replication slot. Engines on one
+// database share the publication, and two run at once during a rolling
+// deploy: while another one streams, tables are only added, or its clients
+// would silently stop getting changes to those this one does not read. The
+// lock is held until this engine's slot exists, so of two that start
+// together the second sees the first. A session lock on its own connection:
+// a transaction would hold up the creation of the slot.
+func (e *Engine) openStream(ctx context.Context, tables map[string]bool) error {
+	conn, err := e.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	const lock = "(hashtextextended('localsync publication', 0))"
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock"+lock); err != nil {
+		return fmt.Errorf("publication lock: %w", err)
+	}
+	defer func() {
+		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(uctx, "SELECT pg_advisory_unlock"+lock); err != nil {
+			_ = conn.Conn().Close(uctx) // closing the session releases it
+		}
+	}()
+	var exists, others bool
+	var published []string
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1),
+		       EXISTS (SELECT 1 FROM pg_replication_slots
+		               WHERE database = current_database() AND active AND slot_name LIKE 'localsync\_%'),
+		       ARRAY(SELECT c.relname::text FROM pg_publication p JOIN pg_publication_rel r ON r.prpubid = p.oid
+		             JOIN pg_class c ON c.oid = r.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		             WHERE p.pubname = $1 AND n.nspname = 'public')`, e.cfg.Publication).Scan(&exists, &others, &published); err != nil {
+		return fmt.Errorf("publication: %w", err)
+	}
+	var names []string
+	for t := range tables {
+		if !others || !slices.Contains(published, t) {
+			names = append(names, "public."+rules.Ident(t))
+		}
+	}
+	slices.Sort(names)
+	pub := " PUBLICATION " + rules.Ident(e.cfg.Publication)
+	// Stored generated columns are left out by default.
+	const generated = "(publish_generated_columns = stored)"
+	var ddl []string
+	switch {
+	case !exists:
+		ddl = []string{"CREATE" + pub + " FOR TABLE " + strings.Join(append(names, "sync.fence"), ", ") + " WITH " + generated}
+	case !others:
+		ddl = []string{"ALTER" + pub + " SET TABLE " + strings.Join(append(names, "sync.fence"), ", "), "ALTER" + pub + " SET " + generated}
+	default:
+		if len(names) > 0 {
+			ddl = []string{"ALTER" + pub + " ADD TABLE " + strings.Join(names, ", ")}
+		}
+		ddl = append(ddl, "ALTER"+pub+" SET "+generated)
+	}
+	for _, q := range ddl {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			return fmt.Errorf("publication: %w", err)
+		}
+	}
+	e.stream, err = repl.Open(ctx, e.cfg.PG, "localsync_"+e.epoch, e.cfg.Publication)
+	return err
 }
 
 // splitOf turns a rule's sharing proposal into analyses, or returns nil
@@ -369,6 +453,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			fn()
 			e.afterChange()
 		case <-tick.C:
+			e.watchTables(ctx)
 			e.retryDue()
 			e.prune()
 			e.pruneSnapCache()
@@ -412,6 +497,78 @@ func (e *Engine) restart(ctx context.Context, cause error) error {
 	return nil
 }
 
+// watchEvery is how often the engine checks that it still streams the
+// tables its rules read.
+const watchEvery = time.Second
+
+// watchTables notices a table that was replaced (dropped and created again,
+// or swapped by renaming) or taken out of the publication. The stream goes
+// by the table's identity, not its name, so its changes would stop arriving
+// with nothing to say so. The engine then starts over, as after a lost
+// stream, and does the same when a rule that did not load (unloaded) would.
+func (e *Engine) watchTables(ctx context.Context) {
+	if e.watching || time.Since(e.watchedAt) < watchEvery {
+		return
+	}
+	e.watching = true
+	epoch, tables, unloaded := e.epoch, e.tables, e.unloaded
+	go func() {
+		moved, err := e.movedTables(ctx, tables)
+		var back []string
+		if err == nil && len(unloaded) > 0 {
+			back, err = e.loadable(ctx, unloaded)
+		}
+		e.Do(func() {
+			e.watching, e.watchedAt = false, time.Now()
+			switch {
+			case err != nil:
+				slog.Debug("table check failed", "err", err)
+			case e.epoch == epoch && len(moved)+len(back) > 0:
+				slog.Warn("starting over", "tables_replaced_or_unpublished", moved, "rules_that_load_again", back)
+				e.stream.Stop()
+			}
+		})
+	}()
+}
+
+// movedTables lists the tables that are no longer the relation of that name,
+// or not in the publication.
+func (e *Engine) movedTables(ctx context.Context, tables map[string]uint32) ([]string, error) {
+	names, oids := make([]string, 0, len(tables)), make([]uint32, 0, len(tables))
+	for t, oid := range tables {
+		names, oids = append(names, t), append(oids, oid)
+	}
+	rows, err := e.pool.Query(ctx, `
+		SELECT w.name FROM unnest($1::text[], $2::oid[]) AS w(name, oid)
+		WHERE NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = w.oid AND c.relname = w.name
+		                  AND c.relnamespace = 'public'::regnamespace)
+		   OR NOT EXISTS (SELECT 1 FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid
+		                  WHERE p.pubname = $3 AND r.prrelid = w.oid)
+		ORDER BY 1`, names, oids, e.cfg.Publication)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// loadable lists the unloaded rules that would load now.
+func (e *Engine) loadable(ctx context.Context, unloaded map[string]string) ([]string, error) {
+	cat, err := catalog.Load(ctx, e.pool)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, r := range e.cfg.Rules {
+		if unloaded[r.Name] == "" {
+			continue
+		}
+		if _, err := rules.Analyze(r, cat); err == nil {
+			names = append(names, r.Name)
+		}
+	}
+	return names, nil
+}
+
 // Do runs fn on the engine goroutine.
 func (e *Engine) Do(fn func()) { e.requests <- fn }
 
@@ -424,20 +581,35 @@ func (e *Engine) afterChange() {
 
 // ---- routing ----
 
-func (e *Engine) rowOf(rel *repl.Relation, t *catalog.Table, vals [][]byte) rules.Row {
+func (e *Engine) colsOf(rel *repl.Relation, t *catalog.Table) relCols {
+	m, ok := e.relMap[rel.ID]
+	if ok && m.rel == rel {
+		return m
+	}
+	m = relCols{rel: rel, idx: make([]int, len(rel.Columns))}
+	gone := make([]bool, len(t.Columns))
+	for i, c := range t.Columns {
+		gone[i] = !c.Virtual // never sent, and no rule reads one
+	}
+	for i, c := range rel.Columns {
+		m.idx[i] = t.ColumnIndex(c)
+		if m.idx[i] >= 0 {
+			gone[m.idx[i]] = false
+		}
+	}
+	if slices.Contains(gone, true) {
+		m.gone = gone
+	}
+	e.relMap[rel.ID] = m
+	return m
+}
+
+func rowOf(m relCols, t *catalog.Table, vals [][]byte) rules.Row {
 	if vals == nil {
 		return nil
 	}
-	m, ok := e.relMap[rel.ID]
-	if !ok || len(m) != len(rel.Columns) {
-		m = make([]int, len(rel.Columns))
-		for i, c := range rel.Columns {
-			m[i] = t.ColumnIndex(c)
-		}
-		e.relMap[rel.ID] = m
-	}
 	row := make(rules.Row, len(t.Columns))
-	for i, ci := range m {
+	for i, ci := range m.idx {
 		if ci >= 0 && i < len(vals) {
 			row[ci] = vals[i]
 		}
@@ -464,27 +636,32 @@ func (e *Engine) route(t *repl.Txn) {
 		if !ok {
 			continue
 		}
+		if c.Kind == 'T' {
+			e.truncated(tbl.Name, t.Commit, touched)
+			continue
+		}
 		// An update with no old tuple (DEFAULT identity, key unchanged) says
 		// nothing about the old values either: it is key-only too, so
 		// nothing narrows it as if the row had not been there before.
-		ch := change{lsn: t.Commit, old: e.rowOf(c.Rel, tbl, c.Old), new: e.rowOf(c.Rel, tbl, c.New), oldKeyOnly: c.OldKeyOnly || c.Kind == 'U' && c.Old == nil}
+		m := e.colsOf(c.Rel, tbl)
+		ch := change{lsn: t.Commit, old: rowOf(m, tbl, c.Old), new: rowOf(m, tbl, c.New), unknown: m.gone, oldKeyOnly: c.OldKeyOnly || c.Kind == 'U' && c.Old == nil}
 		if ch.new != nil && c.Unchanged != nil {
 			// Unchanged TOAST values are not sent. A FULL old row has them;
 			// otherwise (DEFAULT identity) they are unknown, and units keep a
 			// member's stored column or fetch the row by key.
-			m := e.relMap[c.Rel.ID]
+			ch.unknown = slices.Clone(m.gone)
 			for i, unch := range c.Unchanged {
-				if !unch || m[i] < 0 {
+				if !unch || m.idx[i] < 0 {
 					continue
 				}
 				if ch.old != nil && !ch.oldKeyOnly {
-					ch.new[m[i]] = ch.old[m[i]]
+					ch.new[m.idx[i]] = ch.old[m.idx[i]]
 					continue
 				}
 				if ch.unknown == nil {
 					ch.unknown = make([]bool, len(tbl.Columns))
 				}
-				ch.unknown[m[i]] = true
+				ch.unknown[m.idx[i]] = true
 			}
 		}
 		// An update that leaves every column a rule reads unchanged cannot
@@ -501,8 +678,9 @@ func (e *Engine) route(t *repl.Txn) {
 			if update && sameCols(ch.old, ch.new, d.a.RefCols[tbl.Name]) && !unknownIn(ch.unknown, d.a.RefCols[tbl.Name]) {
 				continue
 			}
+			whole := ch.oldKeyOnly || unknownIn(ch.unknown, d.a.RefCols[tbl.Name])
 			for u := range e.byRule[d.a] {
-				if ch.oldKeyOnly || unknownIn(ch.unknown, d.a.RefCols[tbl.Name]) {
+				if whole {
 					// Tables inside subqueries are kept REPLICA IDENTITY FULL;
 					// if one is not, the old values are missing, so re-evaluate.
 					u.addRestriction(restriction{lsn: t.Commit, full: true})
@@ -512,29 +690,31 @@ func (e *Engine) route(t *repl.Txn) {
 			}
 		}
 	}
-	for _, rel := range t.Truncates {
-		if rel == nil || rel.Namespace != "public" {
-			continue
-		}
-		for _, a := range e.byTable[rel.Name] {
-			for u := range e.byRule[a] {
-				u.truncate(t.Commit)
-				touched[u] = struct{}{}
-			}
-		}
-		for _, d := range e.byDep[rel.Name] {
-			for u := range e.byRule[d.a] {
-				u.addRestriction(restriction{lsn: t.Commit, full: true})
-			}
-		}
-	}
 	for u := range touched {
 		u.commit(t.Commit)
 	}
 	e.head = t.Commit
 	e.headEnd = t.End
 	e.ring = append(e.ring, txnRec{xid: t.Xid, lsn: t.Commit, at: time.Now()})
+	if len(e.ringXid) == 0 || int32(t.Xid-e.lastXid) > 0 {
+		e.lastXid = t.Xid
+	}
 	e.ringXid[t.Xid] = t.Commit
+}
+
+// truncated routes a TRUNCATE of a table.
+func (e *Engine) truncated(table string, lsn uint64, touched map[*Unit]struct{}) {
+	for _, a := range e.byTable[table] {
+		for u := range e.byRule[a] {
+			u.truncate(lsn)
+			touched[u] = struct{}{}
+		}
+	}
+	for _, d := range e.byDep[table] {
+		for u := range e.byRule[d.a] {
+			u.addRestriction(restriction{lsn: lsn, full: true})
+		}
+	}
 }
 
 func unknownIn(unknown []bool, cols []int) bool {
@@ -779,11 +959,21 @@ func (e *Engine) boundary(q *query) (uint64, bool) {
 			break
 		}
 	}
-	// Irregular: an invisible commit below B. Only transactions in the
-	// snapshot's in-progress list can be: one that started after the
-	// snapshot also committed after every visible one.
+	// Irregular: an invisible commit below B. A transaction is decoded once
+	// its commit record is written, and visible only later (long after, when
+	// it waits for a synchronous standby). It is then in the snapshot's
+	// in-progress list, or, with no later one finished yet, past its xmax.
+	below := func(xid uint32) bool {
+		lsn, ok := e.ringXid[xid]
+		return ok && lsn < b
+	}
 	for xid := range q.snap.xip {
-		if lsn, ok := e.ringXid[uint32(xid)]; ok && lsn < b && q.snap.widen(uint32(xid)) == xid {
+		if below(uint32(xid)) {
+			return 0, false
+		}
+	}
+	for xid := uint32(q.snap.xmax); int32(e.lastXid-xid) >= 0; xid++ {
+		if below(xid) {
 			return 0, false
 		}
 	}
@@ -1188,6 +1378,7 @@ func (e *Engine) prune() {
 		}
 	}
 	var idle []*Unit
+	cut := map[*Unit]bool{} // history dropped that a client still needs
 	for _, u := range e.units {
 		// A failing unit waits for its retry, not a result: it may go.
 		droppable := u.holds <= 0 && !u.idleSince.IsZero() && (!u.inflight || u.failures > 0)
@@ -1229,9 +1420,14 @@ func (e *Engine) prune() {
 			continue
 		}
 		u.histFrom = keepFrom
+		if cur, ok := minCursor[u]; ok && cur < keepFrom {
+			cut[u] = true
+		}
+	}
+	if len(cut) > 0 {
 		for c := range e.clients {
 			for _, h := range c.holds {
-				if h.u == u && h.delivered() && c.cursor < u.histFrom {
+				if cut[h.u] && h.delivered() && c.cursor < h.u.histFrom {
 					h.phase = holdWaiting
 					e.requestSnapshot(h)
 				}

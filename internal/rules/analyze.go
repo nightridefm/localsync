@@ -49,9 +49,9 @@ type Analysis struct {
 	Deps        []string
 	Tier        int
 	Notes       []string
-	// RefCols, per table, are the columns the rule's WHERE may read (an
-	// over-approximation: every referenced name that is a column of that
-	// table). An update that changes none of them cannot change any
+	// RefCols, per table, are the columns that decide the rule's rows (an
+	// over-approximation: every name it mentions that is a column of that
+	// table, see refCols). An update that changes none of them cannot change any
 	// unit's membership.
 	RefCols map[string][]int
 	// subRows: $sub is in a condition on the rule's own columns (only the
@@ -74,6 +74,10 @@ type Hop struct {
 	Table string
 	Col   string
 	Up    string
+	// NotIn: the test is NOT IN. A row whose Col is NULL is then affected
+	// by every change below: NULL NOT IN (nothing) is TRUE, and NULL as
+	// soon as there is something.
+	NotIn bool
 }
 
 // Occurrence is one place a table appears inside the rule's subqueries.
@@ -166,14 +170,17 @@ func Analyze(rule Rule, cat *catalog.Catalog) (*Analysis, error) {
 		return nil, err
 	}
 	a.Deps = tablesIn(sel)
-	a.refCols(sel.WhereClause, cat)
+	if err := a.refCols(sel, cat); err != nil {
+		return nil, err
+	}
 	if sel.LimitCount != nil || sel.LimitOffset != nil {
 		a.AllFull = true
 		a.Notes = append(a.Notes, "LIMIT/OFFSET: every change re-evaluates the whole unit")
 	}
 	scope := level{table: t, alias: aliasOf(rv)}
 	if sel.WhereClause == nil {
-		a.Fast = true
+		// Every row, unless a LIMIT chooses among them.
+		a.Fast = !a.AllFull
 	} else if !a.AllFull {
 		if e, ok := compile(sel.WhereClause, scope, &a.sl); ok {
 			a.Fast, a.Pred = true, e
@@ -214,14 +221,109 @@ func Analyze(rule Rule, cat *catalog.Catalog) (*Analysis, error) {
 	return a, nil
 }
 
-func (a *Analysis) refCols(where *pg.Node, cat *catalog.Catalog) {
+// refCols fills RefCols from every place a rule can name a column: column
+// references, and the column lists of JOIN ... USING, which are not
+// references. What reads columns without naming them (NATURAL JOIN, a star,
+// a whole row, columns renamed by an alias list) counts as all of them. It
+// rejects a rule that reads a virtual generated column.
+func (a *Analysis) refCols(sel *pg.SelectStmt, cat *catalog.Catalog) error {
 	names := map[string]bool{}
-	visit(where, func(m protoreflect.Message) {
-		if cr, ok := m.Interface().(*pg.ColumnRef); ok && !isStar(cr) {
-			names[lastField(cr)] = true
+	outputs := map[string]bool{}
+	relations := map[string][]*catalog.Table{}
+	stars := map[*pg.ColumnRef]bool{} // of EXISTS (SELECT * ...), which read nothing
+	all := false
+	alias := func(x *pg.Alias) {
+		if x == nil {
+			return
+		}
+		if _, ok := relations[x.Aliasname]; !ok {
+			relations[x.Aliasname] = nil
+		}
+		all = all || len(x.Colnames) > 0
+	}
+	visit(sel, func(m protoreflect.Message) {
+		switch x := m.Interface().(type) {
+		case *pg.RangeVar:
+			alias(x.Alias)
+			if t, ok := cat.Table(x.Relname); ok {
+				relations[aliasOf(x)] = append(relations[aliasOf(x)], t)
+			}
+		case *pg.RangeSubselect:
+			alias(x.Alias)
+		case *pg.RangeFunction:
+			alias(x.Alias)
+		case *pg.JoinExpr:
+			alias(x.Alias)
+			alias(x.JoinUsingAlias)
+			all = all || x.IsNatural
+			for _, n := range x.UsingClause {
+				names[n.GetString_().GetSval()] = true
+			}
+		case *pg.ResTarget:
+			outputs[x.Name] = true
+		case *pg.SubLink:
+			if s := x.Subselect.GetSelectStmt(); x.SubLinkType == pg.SubLinkType_EXISTS_SUBLINK && s != nil {
+				for _, t := range s.TargetList {
+					if cr := t.GetResTarget().GetVal().GetColumnRef(); cr != nil && isStar(cr) {
+						stars[cr] = true
+					}
+				}
+			}
 		}
 	})
-	a.RefCols = map[string][]int{}
+	column := func(name string) bool {
+		return slices.ContainsFunc(a.Deps, func(d string) bool {
+			t, ok := cat.Table(d)
+			return ok && t.ColumnIndex(name) >= 0
+		})
+	}
+	virtual := ""
+	read := func(m protoreflect.Message) {
+		cr, ok := m.Interface().(*pg.ColumnRef)
+		if !ok || stars[cr] {
+			return
+		}
+		if isStar(cr) {
+			all = true
+			return
+		}
+		name := lastField(cr)
+		names[name] = true
+		from := make([]*catalog.Table, 0, 1)
+		if len(cr.Fields) == 1 {
+			if _, row := relations[name]; row {
+				all = true
+			}
+			for _, d := range a.Deps {
+				if t, ok := cat.Table(d); ok {
+					from = append(from, t)
+				}
+			}
+		} else {
+			from = relations[cr.Fields[len(cr.Fields)-2].GetString_().GetSval()]
+		}
+		if !column(name) && !outputs[name] {
+			all = true // a function of the row, written as a column
+		}
+		for _, t := range from {
+			if c, ok := t.Column(name); ok && c.Virtual {
+				virtual = t.Name + "." + name
+			}
+		}
+	}
+	if sel.WhereClause != nil {
+		visit(sel.WhereClause, read)
+	}
+	if sel.LimitCount != nil || sel.LimitOffset != nil {
+		// What the rows are sorted by decides which are within the limit.
+		for _, n := range sel.SortClause {
+			if n.GetSortBy().GetNode().GetAConst() != nil {
+				all = true // ORDER BY 2: a column by its position
+			}
+			visit(n, read)
+		}
+	}
+	a.RefCols = map[string][]int{a.Table.Name: {}}
 	for _, d := range a.Deps {
 		t, ok := cat.Table(d)
 		if !ok {
@@ -229,15 +331,27 @@ func (a *Analysis) refCols(where *pg.Node, cat *catalog.Catalog) {
 		}
 		cols := []int{}
 		for i, c := range t.Columns {
-			if names[c.Name] {
+			if c.Virtual {
+				if all {
+					virtual = t.Name + "." + c.Name
+				}
+				continue
+			}
+			if all || names[c.Name] {
 				cols = append(cols, i)
 			}
 		}
 		a.RefCols[d] = cols
 	}
-	if _, ok := a.RefCols[a.Table.Name]; !ok {
-		a.RefCols[a.Table.Name] = []int{}
+	for _, i := range a.Columns {
+		if a.Table.Columns[i].Virtual {
+			virtual = a.Table.Name + "." + a.Table.Columns[i].Name
+		}
 	}
+	if virtual != "" {
+		return reject("%s is a virtual generated column, which Postgres does not replicate: make it STORED, or do not read it (list the columns instead of *; qualify a name that means another table's)", virtual)
+	}
+	return nil
 }
 
 // isGate: EXISTS / NOT EXISTS over a subquery that never references scope.
@@ -313,6 +427,8 @@ type level struct {
 	alias string
 }
 
+// owns reports whether cr, written at this level, names a column of its
+// table. An alias hides the table's name: that then means an outer level's.
 func (l level) owns(cr *pg.ColumnRef) bool {
 	fs := cr.Fields
 	switch len(fs) {
@@ -320,7 +436,7 @@ func (l level) owns(cr *pg.ColumnRef) bool {
 		return l.table.ColumnIndex(lastField(cr)) >= 0
 	case 2:
 		q := fs[0].GetString_().GetSval()
-		return q == l.alias || q == l.table.Name
+		return q == l.alias
 	}
 	return false
 }
@@ -365,7 +481,7 @@ func (a *Analysis) walk(n *pg.Node, scope level, hops []Hop, scopeUp string, neg
 			a.opaque(n, "IN subquery must select one column")
 			return
 		}
-		a.level(sub.WhereClause, innerScope, lastField(sc), Hop{Table: scope.table.Name, Col: lastField(cr), Up: scopeUp}, hops, neg, nil, cat)
+		a.level(sub.WhereClause, innerScope, lastField(sc), Hop{Table: scope.table.Name, Col: lastField(cr), Up: scopeUp, NotIn: neg}, hops, neg, nil, cat)
 	case pg.SubLinkType_EXISTS_SUBLINK:
 		var rest []*pg.Node
 		var innerCol, outerCol string
@@ -405,21 +521,25 @@ func (a *Analysis) level(where *pg.Node, scope level, valueCol string, up Hop, h
 		if hasSubLink(c) {
 			continue
 		}
+		// What does not compile (a condition on an outer row, say) only fails
+		// to narrow: a change still reaches no rows but those of its value.
 		if e, ok := compile(c, scope, &a.sl); ok {
 			local = append(local, e)
-		} else if referencesOutside(c, scope) {
-			a.opaque(c, "correlated predicate inside a subquery")
-			return
 		}
 	}
-	o := Occurrence{Table: scope.table.Name, ValueCol: valueCol, Hops: chain, NullSensitive: neg}
+	// Below a NOT IN, a change can put a NULL into its list or take the last
+	// one out, and that affects every row, not just those matching a value.
+	below := slices.ContainsFunc(hops, func(h Hop) bool { return h.NotIn })
+	o := Occurrence{Table: scope.table.Name, ValueCol: valueCol, Hops: chain, NullSensitive: neg, Full: below}
 	if len(local) > 0 {
 		o.Narrow = andExpr(local)
 	}
 	a.Occurrences = append(a.Occurrences, o)
 	for _, c := range cs {
 		if hasSubLink(c) {
-			a.walk(c, scope, chain, valueCol, neg, cat)
+			// A subquery's WHERE keeps only what is TRUE, so an outer NOT
+			// does not make its conditions sensitive to NULL.
+			a.walk(c, scope, chain, valueCol, false, cat)
 		}
 	}
 }
@@ -458,7 +578,13 @@ func (o *Occurrence) Restriction(values []string) string {
 	cur := "IN (" + literals(values) + ")"
 	for _, h := range o.Hops {
 		if h.Up == "" {
+			if h.NotIn {
+				return "r." + Ident(h.Col) + " " + cur + " OR r." + Ident(h.Col) + " IS NULL"
+			}
 			return "r." + Ident(h.Col) + " " + cur
+		}
+		if h.NotIn {
+			cur += " OR " + Ident(h.Col) + " IS NULL"
 		}
 		cur = "IN (SELECT " + Ident(h.Up) + " FROM " + Ident(h.Table) + " WHERE " + Ident(h.Col) + " " + cur + ")"
 	}
@@ -550,7 +676,8 @@ func correlation(n *pg.Node, inner, outer level) (string, string, bool) {
 		return "", "", false
 	}
 	l, r := e.Lexpr.GetColumnRef(), e.Rexpr.GetColumnRef()
-	if l == nil || r == nil {
+	// With one name for both, the name means the inner one.
+	if l == nil || r == nil || inner.alias == outer.alias {
 		return "", "", false
 	}
 	qualifiedTo := func(cr *pg.ColumnRef, lv level) bool {
@@ -563,17 +690,6 @@ func correlation(n *pg.Node, inner, outer level) (string, string, bool) {
 		return lastField(r), lastField(l), true
 	}
 	return "", "", false
-}
-
-// referencesOutside reports a column reference not owned by scope.
-func referencesOutside(n *pg.Node, scope level) bool {
-	found := false
-	visit(n, func(m protoreflect.Message) {
-		if cr, ok := m.Interface().(*pg.ColumnRef); ok && !scope.owns(cr) {
-			found = true
-		}
-	})
-	return found
 }
 
 // subPlacement classifies the top-level conjuncts that use parameter k

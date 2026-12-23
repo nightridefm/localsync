@@ -423,6 +423,10 @@ func (e *Engine) want(c *Client, sub string, m *wantMsg) {
 			errs = append(errs, wantErr{ID: w.ID, Error: fmt.Sprintf("too many wants (limit %d)", maxWants)})
 			continue
 		}
+		if why := e.unloaded[w.Rule]; why != "" {
+			errs = append(errs, wantErr{ID: w.ID, Error: "rule does not load: " + why})
+			continue
+		}
 		a, ok := e.analyses[w.Rule]
 		if !ok {
 			errs = append(errs, wantErr{ID: w.ID, Error: "unknown rule " + w.Rule})

@@ -56,7 +56,7 @@ func TestRouteIndexMatchesScan(t *testing.T) {
 						byRule:  map[*rules.Analysis]map[*Unit]struct{}{a: {}},
 						byTable: map[string][]*rules.Analysis{a.Table.Name: {a}},
 						byDep:   map[string][]depRef{},
-						relMap:  map[uint32][]int{},
+						relMap:  map[uint32]relCols{},
 						ringXid: map[uint32]uint64{},
 					}}
 					for i, k := range keys {

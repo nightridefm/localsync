@@ -2,6 +2,7 @@ package wire
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/nightridefm/localsync/internal/catalog"
@@ -15,11 +16,29 @@ func TestParseTimestamp(t *testing.T) {
 		"1999-12-31 23:59:59.999+02":    946677599999000,
 		"1970-01-01 01:00:00+01:00":     0,
 		"infinity":                      math.MaxInt64,
+		"-infinity":                     math.MinInt64,
+		"0001-01-01 00:00:00":           -62135596800000000,
+		"0001-12-31 23:59:59.5+00 BC":   -62135596800500000,
+		"4713-01-01 00:00:00 BC":        -210863520000000000,
+		"10000-01-01 00:00:00+00":       253402300800000000,
+		"294247-01-10 04:00:54.775806":  math.MaxInt64 - 1,
+		"294247-01-10 04:00:54.775809":  math.MinInt64 + 1, // wraps
 	}
 	for in, want := range cases {
 		got, err := ParseTimestamp([]byte(in))
 		if err != nil || got != want {
 			t.Errorf("%s: %d %v, want %d", in, got, err, want)
+		}
+	}
+}
+
+func TestAppendValueRejects(t *testing.T) {
+	for k, v := range map[catalog.Kind]string{
+		catalog.Int: "SECRET", catalog.Float: "SECRET", catalog.Bool: "true", catalog.UUID: "SECRET", catalog.Timestamp: "SECRET-01-01 00:00:00",
+	} {
+		_, err := AppendValue(nil, Column{Name: "c", Kind: k}, []byte(v))
+		if err == nil || !strings.Contains(err.Error(), "column c") || strings.Contains(err.Error(), v+" ") || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("%s: %v", k, err)
 		}
 	}
 }

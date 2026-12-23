@@ -123,13 +123,24 @@ function uuid(b: Uint8Array): string {
 const MAX_I64 = (1n << 63n) - 1n
 const MIN_I64 = -(1n << 63n)
 
+// Before 4713 BC, the first year Postgres stores: a value that wrapped.
+const WRAPPED = -(1n << 62n)
+// Years from here on are past what a Date holds. The calendar repeats every
+// 400 years, so they are formatted 20000 years earlier.
+const MAX_DATE_US = 8_640_000_000_000_000_000n
+const SHIFT_YEARS = 20_000
+const SHIFT_US = BigInt((SHIFT_YEARS / 400) * 146_097) * 86_400_000_000n
+
+/** ISO text in ms, with a signed six-digit year outside 0..9999 like Date's. */
 function timestamp(us: number | bigint): string {
-	if (typeof us === 'bigint') {
-		if (us === MAX_I64) return 'infinity'
-		if (us === MIN_I64) return '-infinity'
-		us = Number(us)
-	}
-	return new Date(Math.floor(us / 1000)).toISOString()
+	if (typeof us === 'number') return new Date(Math.floor(us / 1000)).toISOString()
+	if (us === MAX_I64) return 'infinity'
+	if (us === MIN_I64) return '-infinity'
+	if (us < WRAPPED) us += 1n << 64n
+	const far = us > MAX_DATE_US
+	if (far) us -= SHIFT_US
+	const s = new Date(Number((us - (((us % 1000n) + 1000n) % 1000n)) / 1000n)).toISOString()
+	return far ? `+${Number(s.slice(1, 7)) + SHIFT_YEARS}${s.slice(7)}` : s
 }
 
 /** Reads one non-NULL value. */

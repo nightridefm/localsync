@@ -8,16 +8,20 @@ import type { Column, Kind } from './catalog.ts'
 
 export type Canon = string | null
 
-// 'YYYY-MM-DD[ T]HH:MM:SS[.frac][Z|+HH[:MM]]' -> ISO at millisecond
-// precision (both apps use timestamptz(3); localdb keeps ms).
+// 'YYYY-MM-DD[ T]HH:MM:SS[.frac][Z|+HH[:MM]][ BC]', or ISO with a signed
+// year -> ISO at millisecond precision (both apps use timestamptz(3);
+// localdb keeps ms). The year is written plainly, as Dates end at 275760.
 const TS =
-	/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2})?)?$/
+	/^([+-]?\d{4,6})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2})?)?( BC)?$/
 
 function tsCanon(s: string): Canon {
 	const m = TS.exec(s)
 	if (!m) return `#ts:${s}`
 	const ms = Number(((m[7] ?? '') + '000').slice(0, 3))
-	let t = Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +m[6]!, ms)
+	const year = m[9] ? 1 - +m[1]! : +m[1]!
+	// The calendar repeats every 400 years: compute within 2000..2399.
+	const cycles = Math.floor((year - 2000) / 400)
+	let t = Date.UTC(year - cycles * 400, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +m[6]!, ms)
 	const z = m[8]
 	if (z && z !== 'Z') {
 		const sign = z[0] === '-' ? -1 : 1
@@ -25,7 +29,8 @@ function tsCanon(s: string): Canon {
 		const off = +digits.slice(0, 2) * 60 + (digits.length > 2 ? +digits.slice(2, 4) : 0)
 		t -= sign * off * 60_000
 	}
-	return new Date(t).toISOString()
+	const d = new Date(t)
+	return `${d.getUTCFullYear() + cycles * 400}${d.toISOString().slice(4)}`
 }
 
 function stable(v: unknown): string {

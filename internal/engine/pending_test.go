@@ -77,3 +77,14 @@ func TestSpill(t *testing.T) {
 		})
 	}
 }
+
+// A deleted row is known only by its key. A change to a subquery's table may
+// have asked for the same row already, in the same words.
+func TestSameRestrictionKeepsDeletedKeys(t *testing.T) {
+	u := &Unit{state: ready}
+	u.addRestriction(restriction{lsn: 5, sql: "r.id IN ('1')"})
+	u.addRestriction(restriction{lsn: 5, sql: "r.id IN ('1')", pks: []string{"k"}})
+	if len(u.pending) != 1 || len(u.pending[0].pks) != 1 || u.pending[0].pks[0] != "k" {
+		t.Fatalf("pending %+v", u.pending)
+	}
+}

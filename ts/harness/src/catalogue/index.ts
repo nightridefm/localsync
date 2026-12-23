@@ -57,6 +57,14 @@ function pairViolations(conn: {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+/** A table of the scenario's own (it drops it), known to client and oracle. */
+async function probeTable(ctx: Ctx, columns: string): Promise<string> {
+	const t = `ddl_probe_${randomUUID().slice(0, 8)}`
+	await ctx.db.query(`CREATE TABLE ${t} (${columns})`)
+	await ctx.refreshCatalog()
+	return t
+}
+
 export const catalogue: Scenario[] = [
 	{
 		id: '1',
@@ -1157,6 +1165,408 @@ export const catalogue: Scenario[] = [
 			const back = await ctx.converge(c)
 			c.verifyNoLeaks()
 			return `out ${out}ms, back ${back}ms`
+		},
+	},
+	{
+		id: '25',
+		title: 'revoked through JOIN ... USING, the only place the column is named',
+		async run(ctx) {
+			const p = ctx.principal()
+			ctx.addRule({
+				name: 'using_projects',
+				sql: 'SELECT * FROM project WHERE id IN (SELECT p.id FROM project p JOIN member m USING (org_id) WHERE m.user_id = $sub)',
+			})
+			let w!: Awaited<ReturnType<typeof seedWorld>>
+			await ctx.write(async (q) => {
+				w = await seedWorld(q, {
+					orgs: 2,
+					projects: 2,
+					tasks: 0,
+					comments: 0,
+					memberOf: [[p.sub], []],
+				})
+			})
+			const c = await ctx.connect(p, ['using_projects'])
+			await ctx.converge(c)
+			await ctx.write('UPDATE member SET org_id = $1 WHERE user_id = $2', [w.orgs[1], p.sub])
+			return `${await ctx.converge(c, 5000)}ms`
+		},
+	},
+	{
+		id: '26',
+		title: 'NOT IN with NULLs: on the row, and in what the subquery returns',
+		async run(ctx) {
+			const p = ctx.principal()
+			ctx.addRule({
+				name: 'sink_not_tagged',
+				sql: 'SELECT * FROM kitchen_sink WHERE owner = $sub AND note NOT IN (SELECT label FROM tag)',
+			})
+			ctx.addRule({
+				name: 'tag_not_archived',
+				sql: 'SELECT * FROM tag WHERE label NOT IN (SELECT txn_tag FROM task WHERE project_id IN (SELECT id FROM project WHERE archived)) AND label <> $sub',
+			})
+			await ctx.write(async (q) => {
+				await q(
+					`INSERT INTO kitchen_sink (id, owner, note) VALUES (gen_random_uuid(), $1, NULL), (gen_random_uuid(), $1, 'a'), (gen_random_uuid(), $1, 'b')`,
+					[p.sub]
+				)
+				// Tasks without a txn_tag, in a project not archived yet.
+				await seedWorld(q, { orgs: 1, projects: 1, tasks: 2, comments: 0, memberOf: [[]] })
+			})
+			const sink = await ctx.connect(p, ['sink_not_tagged'])
+			const tag = await ctx.connect(p, ['tag_not_archived'])
+			await ctx.converge(sink)
+			// The first tag: x NOT IN (empty) was TRUE for the NULL note too.
+			await ctx.write(`INSERT INTO tag VALUES (gen_random_uuid(), 'a')`)
+			const row = await ctx.converge(sink, 5000)
+			await ctx.converge(tag)
+			// The subquery now returns a NULL: no label is NOT IN it.
+			await ctx.write('UPDATE project SET archived = true')
+			const set = await ctx.converge(tag, 5000)
+			await ctx.write('UPDATE project SET archived = false')
+			await ctx.converge(tag, 5000)
+			await ctx.write('DELETE FROM tag')
+			await ctx.converge(sink, 5000)
+			return `NULL row out ${row}ms, NULL in the set ${set}ms`
+		},
+	},
+	{
+		id: '27',
+		title: 'stored generated columns: sent, and filtered on, like any other',
+		async run(ctx) {
+			const p = ctx.principal()
+			const t = await probeTable(
+				ctx,
+				`id uuid PRIMARY KEY, owner text NOT NULL, a int, twice int GENERATED ALWAYS AS (a * 2) STORED`
+			)
+			try {
+				ctx.addRule({ name: t, sql: `SELECT * FROM ${t} WHERE owner = $sub AND twice <> 10` })
+				await ctx.write(`INSERT INTO ${t} VALUES (gen_random_uuid(), $1, 1)`, [p.sub])
+				const c = await ctx.connect(p, [t])
+				await ctx.converge(c)
+				await ctx.write(`INSERT INTO ${t} VALUES (gen_random_uuid(), $1, 2)`, [p.sub])
+				await ctx.converge(c, 5000)
+				await ctx.write(`UPDATE ${t} SET a = 7 WHERE a = 1`)
+				await ctx.converge(c, 5000)
+				await ctx.write(`UPDATE ${t} SET a = 5 WHERE a = 7`)
+				return `${await ctx.converge(c, 5000)}ms`
+			} finally {
+				await ctx.db.query(`DROP TABLE ${t}`)
+			}
+		},
+	},
+	{
+		id: '28',
+		title: 'a migration that replaces a column: the new one is never sent as the old',
+		async run(ctx) {
+			const p = ctx.principal()
+			const t = await probeTable(ctx, 'id uuid PRIMARY KEY, title text, note text, hidden bool')
+			try {
+				// Row-local, so changes are decided on the WAL row alone.
+				ctx.addRule({ name: t, sql: `SELECT id, title, note FROM ${t}`, public: true })
+				const open = `${t}_open`
+				ctx.addRule({
+					name: open,
+					sql: `SELECT id, title FROM ${t} WHERE hidden IS NOT TRUE`,
+					public: true,
+				})
+				await ctx.write(`INSERT INTO ${t} VALUES (gen_random_uuid(), 'one', 'fine', false)`)
+				const c = await ctx.connect(p, [t])
+				const o = await ctx.connect(p, [open])
+				await ctx.converge(c)
+				await ctx.converge(o)
+				await ctx.write(`UPDATE ${t} SET title = 'two'`)
+				await ctx.converge(c)
+				await ctx.db.query(
+					`ALTER TABLE ${t} DROP COLUMN note, ADD COLUMN salary text, DROP COLUMN hidden, ADD COLUMN secret bool`
+				)
+				await ctx.db.query(`INSERT INTO ${t} VALUES (gen_random_uuid(), 'three', 'SALARY', true)`)
+				await sleep(1000)
+				const db = (x: typeof c) => x.client.replica.db
+				const sent = db(c).selectValue(`SELECT count(*) FROM ${t} WHERE note = 'SALARY'`)
+				if (sent) throw new Fail('the new column arrived under the old name')
+				// Whether a row is hidden can no longer be told.
+				const shown = db(o).selectValue(`SELECT count(*) FROM ${t} WHERE title = 'three'`)
+				if (shown) throw new Fail('a filter on a dropped column let a row through')
+				return 'nothing sent that the rule cannot tell'
+			} finally {
+				await ctx.db.query(`DROP TABLE ${t}`)
+			}
+		},
+	},
+	{
+		id: '29',
+		title: 'a second engine with fewer rules starts beside this one (a rolling deploy)',
+		async run(ctx) {
+			const p = ctx.principal()
+			await ctx.write(async (q) => {
+				await seedWorld(q, { orgs: 1, projects: 1, tasks: 3, comments: 0, memberOf: [[p.sub]] })
+			})
+			const c = await ctx.connect(p, ['tasks', 'tags'])
+			await ctx.converge(c)
+			const stop = await ctx.adapter.startSecond([ctx.rule('sink')])
+			try {
+				await ctx.write(async (q) => {
+					await q(`UPDATE task SET title = 'during'`)
+					await q(`INSERT INTO tag VALUES (gen_random_uuid(), 'during')`)
+				})
+				const during = await ctx.converge(c, 5000)
+				await stop()
+				await ctx.write(`UPDATE task SET title = 'after'`)
+				await ctx.converge(c, 5000)
+				return `${during}ms with both running`
+			} finally {
+				await stop()
+			}
+		},
+	},
+	{
+		id: '30',
+		title: 'ORDER BY ... LIMIT follows the column it sorts by, and no other change',
+		async run(ctx) {
+			const p = ctx.principal()
+			const t = await probeTable(ctx, 'id uuid PRIMARY KEY, score int NOT NULL, note text')
+			try {
+				ctx.addRule({
+					name: t,
+					sql: `SELECT id, score, note FROM ${t} ORDER BY score DESC LIMIT 2`,
+					public: true,
+				})
+				await ctx.write(`INSERT INTO ${t} SELECT gen_random_uuid(), g FROM generate_series(1, 5) g`)
+				const c = await ctx.connect(p, [t])
+				await ctx.converge(c)
+				await ctx.write(`UPDATE ${t} SET score = 100 WHERE score = 1`)
+				const ms = await ctx.converge(c, 5000)
+				await ctx.write(`UPDATE ${t} SET note = 'x'`)
+				await ctx.converge(c, 5000)
+				return `${ms}ms`
+			} finally {
+				await ctx.db.query(`DROP TABLE ${t}`)
+			}
+		},
+	},
+	{
+		id: '31',
+		title: 'timestamps before year 1 and after 9999, in a snapshot and live',
+		async run(ctx) {
+			const p = ctx.principal()
+			const odd = [
+				'0044-03-15 12:00:00.123 BC',
+				'4713-01-01 00:00:00 BC',
+				'0001-01-01 00:00:00',
+				'10000-01-01 00:00:00',
+				'275760-09-13 00:00:01',
+				'290000-02-28 23:59:59.999',
+			]
+			const insert = (ts: string) =>
+				ctx.write(
+					'INSERT INTO kitchen_sink (id, owner, ts, tsn) VALUES (gen_random_uuid(), $1, $2::text::timestamptz, $2::text::timestamp)',
+					[p.sub, ts]
+				)
+			for (const ts of odd) await insert(ts)
+			const c = await ctx.connect(p, ['sink'])
+			await ctx.converge(c, 5000)
+			for (const ts of odd) await insert(ts)
+			const ms = await ctx.converge(c, 5000)
+			const n = c.client.replica.db.selectValue('SELECT count(*) FROM kitchen_sink')
+			if (n !== 2 * odd.length) throw new Fail(`${n} of ${2 * odd.length} rows`)
+			return `${ms}ms`
+		},
+	},
+	{
+		id: '32',
+		title: 'a column changes to a type the engine does not expect: reported, not skipped',
+		async run(ctx) {
+			const t = await probeTable(ctx, 'id uuid PRIMARY KEY, n int')
+			try {
+				ctx.addRule({ name: t, sql: `SELECT * FROM ${t}`, public: true })
+				await ctx.write(`INSERT INTO ${t} VALUES (gen_random_uuid(), 1)`)
+				const c = await ctx.connect(ctx.principal(), [t])
+				await ctx.converge(c)
+				await ctx.db.query(`ALTER TABLE ${t} ALTER COLUMN n TYPE text`)
+				await ctx.db.query(`INSERT INTO ${t} VALUES (gen_random_uuid(), 'PRIVATE')`)
+				const start = Date.now()
+				for (;;) {
+					const f = c.client.failedWants()[0]
+					if (f?.error.includes('PRIVATE')) throw new Fail(`the error shows the value: ${f.error}`)
+					if (f) return `reported in ${Date.now() - start}ms`
+					if (Date.now() - start > 5000) throw new Fail('a row is missing and nothing says so')
+					await sleep(20)
+				}
+			} finally {
+				await ctx.db.query(`DROP TABLE ${t}`)
+			}
+		},
+	},
+	{
+		id: '33',
+		title: 'rows deleted after the rows that granted them, in one transaction',
+		async run(ctx) {
+			const p = ctx.principal()
+			const doc = await probeTable(ctx, 'id uuid PRIMARY KEY, title text')
+			const grant = await probeTable(ctx, 'id uuid PRIMARY KEY, doc_id uuid, user_id text')
+			try {
+				ctx.addRule({
+					name: doc,
+					sql: `SELECT * FROM ${doc} WHERE id IN (SELECT doc_id FROM ${grant} WHERE user_id = $sub)`,
+				})
+				const ids = Array.from({ length: 4 }, () => randomUUID())
+				await ctx.write(async (q) => {
+					for (const id of ids) {
+						await q(`INSERT INTO ${doc} VALUES ($1, 'x')`, [id])
+						await q(`INSERT INTO ${grant} VALUES (gen_random_uuid(), $1, $2)`, [id, p.sub])
+					}
+				})
+				const c = await ctx.connect(p, [doc])
+				await ctx.converge(c)
+				await ctx.write(async (q) => {
+					await q(`DELETE FROM ${grant} WHERE doc_id = $1`, [ids[0]])
+					await q(`DELETE FROM ${doc} WHERE id = $1`, [ids[0]])
+				})
+				const ms = await ctx.converge(c, 5000)
+				await ctx.write(async (q) => {
+					await q(`DELETE FROM ${doc} WHERE id = $1`, [ids[1]])
+					await q(`DELETE FROM ${grant} WHERE doc_id = $1`, [ids[1]])
+				})
+				await ctx.converge(c, 5000)
+				return `${ms}ms`
+			} finally {
+				await ctx.db.query(`DROP TABLE ${doc}, ${grant}`)
+			}
+		},
+	},
+	{
+		id: '34',
+		title: 'TRUNCATE and reload in one transaction, on a synced table and on a gate',
+		async run(ctx) {
+			const p = ctx.principal()
+			const t = await probeTable(ctx, 'id uuid PRIMARY KEY, n int')
+			const closed = await probeTable(ctx, 'id uuid PRIMARY KEY, active bool')
+			const gated = `${t}_gated`
+			try {
+				ctx.addRule({ name: t, sql: `SELECT * FROM ${t}`, public: true })
+				ctx.addRule({
+					name: gated,
+					sql: `SELECT * FROM ${t} WHERE NOT EXISTS (SELECT 1 FROM ${closed} WHERE active)`,
+					public: true,
+				})
+				const fill = `INSERT INTO ${t} SELECT gen_random_uuid(), g FROM generate_series(1, 3) g`
+				await ctx.write(fill)
+				const c = await ctx.connect(p, [t])
+				const g = await ctx.connect(p, [gated])
+				await ctx.converge(c)
+				await ctx.converge(g)
+				await ctx.write(async (q) => {
+					await q(fill)
+					await q(`TRUNCATE ${t}`)
+					await q(fill)
+				})
+				const ms = await ctx.converge(c, 5000)
+				await ctx.converge(g, 5000)
+				await ctx.write(async (q) => {
+					await q(`TRUNCATE ${closed}`)
+					await q(`INSERT INTO ${closed} VALUES (gen_random_uuid(), true)`)
+				})
+				await ctx.converge(g, 5000)
+				return `${ms}ms`
+			} finally {
+				await ctx.db.query(`DROP TABLE ${t}, ${closed}`)
+			}
+		},
+	},
+	{
+		id: '35',
+		title:
+			'a table replaced under a live engine: swapped by renaming, or dropped and created again',
+		async run(ctx) {
+			const p = ctx.principal()
+			const t = await probeTable(ctx, 'id uuid PRIMARY KEY, n int')
+			const grant = await probeTable(ctx, 'id uuid PRIMARY KEY, n int, user_id text')
+			const mine = `${t}_mine`
+			const swap = async (table: string, fill: string) => {
+				await ctx.db.query(`CREATE TABLE ${table}_new (LIKE ${table} INCLUDING ALL)`)
+				await ctx.db.query(fill)
+				await ctx.db.tx(async (q) => {
+					await q(`DROP TABLE ${table}`)
+					await q(`ALTER TABLE ${table}_new RENAME TO ${table}`)
+				})
+			}
+			try {
+				ctx.addRule({ name: t, sql: `SELECT * FROM ${t}`, public: true })
+				ctx.addRule({
+					name: mine,
+					sql: `SELECT * FROM ${t} WHERE n IN (SELECT n FROM ${grant} WHERE user_id = $sub)`,
+				})
+				await ctx.write(`INSERT INTO ${t} SELECT gen_random_uuid(), g FROM generate_series(1, 3) g`)
+				await ctx.write(`INSERT INTO ${grant} VALUES (gen_random_uuid(), 1, $1)`, [p.sub])
+				const all = await ctx.connect(p, [t])
+				const own = await ctx.connect(p, [mine])
+				await ctx.converge(all)
+				await ctx.converge(own)
+
+				await swap(t, `INSERT INTO ${t}_new SELECT * FROM ${t} WHERE n < 3`)
+				await ctx.write(`INSERT INTO ${t} VALUES (gen_random_uuid(), 1)`)
+				const ms = await ctx.converge(all, 10_000)
+				await ctx.converge(own, 10_000)
+				await ctx.write(`UPDATE ${t} SET n = n + 1`)
+				await ctx.converge(all, 5000)
+
+				// The table that decides access: nobody has any now.
+				await ctx.write(`INSERT INTO ${t} VALUES (gen_random_uuid(), 1)`)
+				await ctx.converge(own, 5000)
+				if (!own.replicaRows().get(t)?.size) throw new Fail('nothing to revoke')
+				await swap(grant, 'SELECT 1')
+				const revoked = await ctx.converge(own, 10_000)
+
+				// Gone, then back: reported meanwhile, and nobody else notices,
+				// not even when the engine loses its stream just then.
+				const other = await ctx.connect(p, ['sink'])
+				own.unchecked = all.unchecked = true
+				await ctx.db.query(`DROP TABLE ${t}`)
+				const start = Date.now()
+				while (!all.client.failedWants().length) {
+					if (Date.now() - start > 10_000) throw new Fail('a dropped table is not reported')
+					await sleep(20)
+				}
+				await ctx.write(`INSERT INTO kitchen_sink (id, owner) VALUES (gen_random_uuid(), $1)`, [
+					p.sub,
+				])
+				await ctx.converge(other, 10_000)
+				await ctx.db.query(
+					`SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots
+					 WHERE slot_name LIKE $1 AND database = current_database() AND active`,
+					[ctx.adapter.replicationSlots]
+				)
+				await ctx.write(`INSERT INTO kitchen_sink (id, owner) VALUES (gen_random_uuid(), $1)`, [
+					p.sub,
+				])
+				await ctx.converge(other, 10_000)
+				await ctx.db.query(`CREATE TABLE ${t} (id uuid PRIMARY KEY, n int)`)
+				await ctx.db.query(`INSERT INTO ${t} VALUES (gen_random_uuid(), 9)`)
+				await ctx.converge(all, 15_000)
+				return `data ${ms}ms, access ${revoked}ms`
+			} finally {
+				await ctx.db.query(`DROP TABLE IF EXISTS ${t}, ${grant}, ${t}_new, ${grant}_new`)
+			}
+		},
+	},
+	{
+		id: '36',
+		title: 'infinite floats, in a big snapshot and live',
+		async run(ctx) {
+			const p = ctx.principal()
+			const insert = (n: number) =>
+				ctx.write(
+					`INSERT INTO kitchen_sink (id, owner, f8)
+					 SELECT gen_random_uuid(), $1, (ARRAY['Infinity', '-Infinity', '1.5']::float8[])[g % 3 + 1]
+					 FROM generate_series(1, $2::int) g`,
+					[p.sub, n]
+				)
+			await insert(150)
+			const c = await ctx.connect(p, ['sink'])
+			await ctx.converge(c, 5000)
+			await insert(3)
+			return `${await ctx.converge(c, 5000)}ms`
 		},
 	},
 ]

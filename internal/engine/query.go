@@ -90,12 +90,9 @@ func parseSnapshot(s string) (snapshot, error) {
 }
 
 // widen turns a 32-bit stream xid into an xid8 relative to the snapshot.
+// The nearer one: a transaction of the stream may be newer than xmax.
 func (s snapshot) widen(xid uint32) uint64 {
-	full := s.xmax&^0xffffffff | uint64(xid)
-	if full > s.xmax {
-		full -= 1 << 32
-	}
-	return full
+	return s.xmax + uint64(int64(int32(xid-uint32(s.xmax))))
 }
 
 func (s snapshot) visible(xid uint32) bool {
@@ -216,13 +213,15 @@ func (q *query) run(ctx context.Context, pool *pgxpool.Pool, snapID string) {
 			}
 			hashes := slab[:n:n]
 			slab = slab[n:]
+			// A row that cannot be sent fails the query: the unit is then
+			// reported, where skipping the row would lose it silently.
 			row, err := enc.AppendRowHashed(nil, raw[:n], hashes)
 			if err != nil {
-				continue
+				return err
 			}
 			key, err := enc.AppendPK(nil, raw[:n])
 			if err != nil {
-				continue
+				return err
 			}
 			r := resultRow{key: string(key), row: row, hashes: hashes, member: true}
 			if !q.full {

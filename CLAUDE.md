@@ -65,5 +65,5 @@ caches over the core, each with a switch back to the slow path
   (the rule SQL run directly in Postgres), never protocol details.
 - Any correctness shortcut must have a safe fallback (when analysis is
   unsure, re-query); a wrong rewrite is a visibility leak.
-- The harness, `smash` and the browser runs share one database: run them
+- The harness, `smash`, `rules` and the browser runs share one database: run them
   one at a time.

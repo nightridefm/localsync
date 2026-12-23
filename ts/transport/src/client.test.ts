@@ -598,6 +598,26 @@ void test('a token is refreshed once, late in its life, however short that is or
 	}
 })
 
+void test('a token valid for longer than a timer can wait is not refreshed at once', async () => {
+	const db = sqlite()
+	db.exec(DDL)
+	const { sockets, WebSocket } = fakeWebSocket((ws, want) =>
+		queueMicrotask(() => ws.say(units(want)))
+	)
+	const exp = Math.floor(Date.now() / 1000) + 30 * 86_400
+	const client = new SyncClient({
+		url: 'ws://engine.test/sync',
+		token: () => `x.${btoa(JSON.stringify({ sub: 'u', exp }))}.x`,
+		db,
+		WebSocket,
+	})
+	client.start([{ rule: 'task' }])
+	// Real timers: only they overflow.
+	await new Promise((r) => setTimeout(r, 100))
+	client.stop()
+	assert.equal(sockets.length, 1)
+})
+
 void test('a token that cannot be had says nothing about the transport', async (t) => {
 	t.mock.timers.enable({ apis: ['setTimeout'] })
 	const db = sqlite()

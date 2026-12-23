@@ -5,7 +5,8 @@
 	"scripts": {
 		"check": "tsc -p tsconfig.json",
 		"smash": "node src/smash.ts",
-		"parallel": "node src/parallel.ts"
+		"parallel": "node src/parallel.ts",
+		"rules": "node src/rules.ts"
 	},
 	"dependencies": {
 		"@nightride/localsync-harness": "workspace:*"

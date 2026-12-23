@@ -97,6 +97,8 @@ const wsRetryMs = 10 * 60_000
 // connection in a row that failed or never answered.
 const retryMs = 250
 const retryMaxMs = 10_000
+// The longest wait a timer takes (24.8 days); a longer one fires at once.
+const timerMaxMs = 2 ** 31 - 1
 
 // A unit is a rule, its parameters and the principal: the same rule for
 // someone else (another user signing in on this database, a masquerade) is
@@ -364,7 +366,7 @@ export class SyncClient {
 		// A minute before the end, or a quarter of what is left of a short
 		// one: a fixed minute would reconnect a client with minute-long
 		// tokens every few seconds.
-		const delay = Math.max(5_000, left - Math.min(60_000, left / 4))
+		const delay = Math.min(timerMaxMs, Math.max(5_000, left - Math.min(60_000, left / 4)))
 		this.refreshTimer = setTimeout(() => this.rewant(), delay)
 	}
 

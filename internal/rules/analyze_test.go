@@ -286,3 +286,161 @@ func TestOperandCasts(t *testing.T) {
 		}
 	}
 }
+
+// Columns read without a column reference count too: pruning an update of
+// one would leave a revoked row with the client.
+func TestRefColsUnnamed(t *testing.T) {
+	c := fixtureCatalog(t)
+	for _, tc := range []struct {
+		sql, table, col string
+		read            bool
+	}{
+		{`SELECT * FROM project WHERE id IN (SELECT p.id FROM project p JOIN member m USING (org_id) WHERE m.user_id = $sub)`, "member", "org_id", true},
+		{`SELECT * FROM project WHERE id IN (SELECT p.id FROM project p JOIN member m USING (org_id) WHERE m.user_id = $sub)`, "member", "role", false},
+		{`SELECT * FROM task WHERE id IN (SELECT c.task_id FROM comment c NATURAL JOIN project_tag WHERE body = $sub)`, "project_tag", "tag_id", true},
+		{`SELECT * FROM task WHERE title IN (SELECT m.z FROM member AS m(w, x, y, z) WHERE m.y = $sub)`, "member", "role", true},
+		{`SELECT * FROM task WHERE title = $sub AND EXISTS (SELECT 1 FROM member m WHERE m.org_id = task.project_id AND m IS NOT NULL)`, "member", "role", true},
+		{`SELECT * FROM task WHERE title = $sub AND EXISTS (SELECT * FROM member m WHERE m.org_id = task.project_id)`, "member", "role", false},
+		{`SELECT * FROM task ORDER BY title LIMIT 3`, "task", "title", true},
+		{`SELECT * FROM task ORDER BY title LIMIT 3`, "task", "done", false},
+		{`SELECT * FROM task ORDER BY 3 LIMIT 3`, "task", "title", true},
+	} {
+		a := analyze(t, c, tc.sql)
+		tbl, _ := c.Table(tc.table)
+		if got := slices.Contains(a.RefCols[tc.table], tbl.ColumnIndex(tc.col)); got != tc.read {
+			t.Errorf("%s: %s.%s read = %v, want %v", tc.sql, tc.table, tc.col, got, tc.read)
+		}
+	}
+}
+
+func TestNotInNulls(t *testing.T) {
+	c := fixtureCatalog(t)
+	a := analyze(t, c, `SELECT * FROM kitchen_sink WHERE note NOT IN (SELECT label FROM tag)`)
+	if got, want := occ(a, "tag").Restriction([]string{"x"}), `r."note" IN ('x') OR r."note" IS NULL`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	a = analyze(t, c, `SELECT * FROM task WHERE id IN (SELECT task_id FROM comment WHERE txn_tag NOT IN (SELECT label FROM tag))`)
+	if got, want := occ(a, "tag").Restriction([]string{"x"}), `r."id" IN (SELECT "task_id" FROM "comment" WHERE "txn_tag" IN ('x') OR "txn_tag" IS NULL)`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	// NOT IN inside NOT IN: both lists are sensitive to a NULL.
+	a = analyze(t, c, `SELECT * FROM task WHERE title NOT IN (SELECT body FROM comment WHERE txn_tag NOT IN (SELECT label FROM tag))`)
+	if o := occ(a, "comment"); o.Full || !o.NullSensitive {
+		t.Errorf("outer list %+v", o)
+	}
+	if o := occ(a, "tag"); !o.Full {
+		t.Errorf("below a NOT IN %+v", o)
+	}
+}
+
+// Rows and values Postgres does not replicate as the rule sees them.
+func TestNotReplicated(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Pool(t)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
+		CREATE TABLE nr_part (id int PRIMARY KEY) PARTITION BY RANGE (id);
+		CREATE TABLE nr_leaf PARTITION OF nr_part DEFAULT;
+		CREATE TABLE nr_parent (id int PRIMARY KEY);
+		CREATE TABLE nr_child () INHERITS (nr_parent);
+		CREATE TABLE nr_gen (id int PRIMARY KEY, a int, s int GENERATED ALWAYS AS (a) STORED, v int GENERATED ALWAYS AS (a) VIRTUAL);
+		CREATE TABLE nr_other (id int PRIMARY KEY, v int)`); err != nil {
+		t.Fatal(err)
+	}
+	c, err := catalog.Load(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := c.Table("nr_gen"); g.Columns[2].Virtual || !g.Columns[3].Virtual {
+		t.Fatalf("generated columns %+v", g.Columns)
+	}
+	for sql, why := range map[string]string{
+		`SELECT * FROM nr_part`:   "partitioned",
+		`SELECT * FROM nr_parent`: "child tables",
+		`SELECT * FROM nr_other WHERE id IN (SELECT id FROM nr_part)`: "partitioned",
+		`SELECT * FROM nr_leaf`:                   "",
+		`SELECT * FROM nr_gen`:                    "virtual",
+		`SELECT id, v FROM nr_gen`:                "virtual",
+		`SELECT id FROM nr_gen WHERE v = 1`:       "virtual",
+		`SELECT id, a, s FROM nr_gen WHERE s = 1`: "",
+		`SELECT * FROM nr_other WHERE id IN (SELECT id FROM nr_gen WHERE v = 1)`:        "virtual",
+		`SELECT id FROM nr_gen WHERE id IN (SELECT o.id FROM nr_other o WHERE o.v = 1)`: "",
+	} {
+		_, err := Analyze(Rule{Name: "r", SQL: sql, Public: true}, c)
+		if (why == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), why) {
+			t.Errorf("%s: %v (want %q)", sql, err, why)
+		}
+	}
+}
+
+// Whether a row is within a LIMIT is never decided on the row alone.
+func TestLimitIsNotFast(t *testing.T) {
+	c := fixtureCatalog(t)
+	for _, sql := range []string{
+		`SELECT * FROM task ORDER BY title LIMIT 3`,
+		`SELECT * FROM task WHERE title = 'x' ORDER BY title LIMIT 3`,
+		`SELECT * FROM task WHERE EXISTS (SELECT 1 FROM member WHERE user_id = $sub) ORDER BY title LIMIT 3`,
+	} {
+		a := analyze(t, c, sql)
+		if a.Fast || a.Tier != 3 {
+			t.Errorf("%s: fast=%v tier %d", sql, a.Fast, a.Tier)
+		}
+		if a.Split != nil {
+			if b, err := Analyze(a.Split.Body, c); err != nil || b.Fast {
+				t.Errorf("body %s: %v, fast", a.Split.Body.SQL, err)
+			}
+		}
+	}
+}
+
+// A change to a table inside a subquery must reach the rule, whatever else
+// the subquery says about the outer row.
+func TestCorrelatedConditionsKeepTheirTable(t *testing.T) {
+	c := fixtureCatalog(t)
+	for _, sql := range []string{
+		`SELECT * FROM task WHERE project_id IN (SELECT m.org_id FROM member m WHERE m.role = 'x' OR m.user_id = task.title)`,
+		`SELECT * FROM task WHERE EXISTS (SELECT 1 FROM member m WHERE m.org_id = task.project_id AND m.user_id = task.title)`,
+		`SELECT * FROM task WHERE NOT EXISTS (SELECT 1 FROM member m WHERE m.org_id = task.project_id AND m.role <> task.title)`,
+		`SELECT * FROM task WHERE project_id IN (SELECT p.id FROM project p WHERE EXISTS (SELECT 1 FROM member m WHERE m.org_id = p.org_id AND m.user_id = task.title))`,
+	} {
+		a, err := Analyze(Rule{Name: "r", SQL: sql, Public: true}, c)
+		if err != nil {
+			t.Errorf("%s: %v", sql, err)
+			continue
+		}
+		for _, d := range a.Deps {
+			if d != a.Table.Name && !slices.ContainsFunc(a.Occurrences, func(o Occurrence) bool { return o.Table == d }) {
+				t.Errorf("%s: changes to %s reach nothing", sql, d)
+			}
+		}
+	}
+}
+
+// Whose column a name means decides what a change is tested on. An alias
+// hides its table's name; an inner table hides an outer one of its name.
+func TestSelfJoinNames(t *testing.T) {
+	c := fixtureCatalog(t)
+	for sql, want := range map[string]struct{ full, narrow bool }{
+		// Linked by project_id; the second condition is on the outer row.
+		`SELECT * FROM task WHERE EXISTS (SELECT 1 FROM task o WHERE o.project_id = task.project_id AND o.title = task.title)`: {false, false},
+		// The outer row only: nothing links, nothing narrows.
+		`SELECT * FROM task WHERE EXISTS (SELECT 1 FROM task o WHERE o.title <> task.title)`: {true, false},
+		// Both sides are the inner table's.
+		`SELECT * FROM task WHERE EXISTS (SELECT 1 FROM task WHERE title = task.id::text)`:        {true, false},
+		`SELECT * FROM task WHERE EXISTS (SELECT 1 FROM task WHERE project_id = task.project_id)`: {true, true},
+		`SELECT * FROM task WHERE EXISTS (SELECT 1 FROM task WHERE task.title = 'x')`:             {true, true},
+	} {
+		a, err := Analyze(Rule{Name: "r", SQL: sql, Public: true}, c)
+		if err != nil {
+			t.Errorf("%s: %v", sql, err)
+			continue
+		}
+		if len(a.Occurrences) != 1 || a.Occurrences[0].Full != want.full || (a.Occurrences[0].Narrow != nil) != want.narrow {
+			t.Errorf("%s: %+v", sql, a.Occurrences)
+		}
+	}
+}

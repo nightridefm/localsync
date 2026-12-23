@@ -1,6 +1,6 @@
 # Every push: static checks, the Go and client tests, and the capability
-# catalogue over both transports, the hostile suite and a short faulted
-# simulation, all against the compose Postgres. The browser runs import
+# catalogue over both transports, the hostile suite, a short faulted
+# simulation and random rules, all against the compose Postgres. The browser runs import
 # localdb's source, so localdb is checked out beside this repository, the
 # same layout as a local checkout (../localdb).
 name: ci
@@ -52,3 +52,4 @@ jobs:
       - run: pnpm test
       - run: LOCALSYNC_SKIP_BUILD=1 pnpm harness hostile
       - run: LOCALSYNC_SKIP_BUILD=1 pnpm sim parallel --jobs 4 --seeds 100-107 --faults
+      - run: LOCALSYNC_SKIP_BUILD=1 pnpm sim parallel --rules --jobs 4 --seeds 1-8 --steps 200

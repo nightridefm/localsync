@@ -25,10 +25,15 @@ func TestSnapshotVisibility(t *testing.T) {
 	if got := w.widen(5); got != 1<<32|5 {
 		t.Errorf("widen same epoch: %d", got)
 	}
+	// A transaction newer than the snapshot, in any epoch.
+	if w.visible(uint32(w.xmax)) || w.visible(uint32(w.xmax)+7) {
+		t.Error("newer than the snapshot, and visible")
+	}
 }
 
 func TestBoundary(t *testing.T) {
 	e := &Engine{epochState: epochState{start: 10, ringXid: map[uint32]uint64{}}}
+	e.lastXid = 103
 	e.ring = []txnRec{{xid: 100, lsn: 20}, {xid: 101, lsn: 30}, {xid: 102, lsn: 40}, {xid: 103, lsn: 50}}
 	for _, t := range e.ring {
 		e.ringXid[t.xid] = t.lsn
@@ -46,6 +51,15 @@ func TestBoundary(t *testing.T) {
 	if _, ok := e.boundary(&query{snap: snap("101:104:101,103"), lsnS: 60}); ok {
 		t.Error("irregular snapshot accepted")
 	}
+	// 101 again, but 102 was the last to finish before 103 (now past xmax)
+	// wrote a commit record of its own below 102's.
+	e.ring[2], e.ring[3] = txnRec{xid: 103, lsn: 40}, txnRec{xid: 102, lsn: 50}
+	e.ringXid[103], e.ringXid[102] = 40, 50
+	if _, ok := e.boundary(&query{snap: snap("103:103:"), lsnS: 60}); ok {
+		t.Error("a commit past xmax below the boundary accepted")
+	}
+	e.ring[2], e.ring[3] = txnRec{xid: 102, lsn: 40}, txnRec{xid: 103, lsn: 50}
+	e.ringXid[102], e.ringXid[103] = 40, 50
 	// Nothing visible in the ring: boundary is the stream start.
 	b, ok = e.boundary(&query{snap: snap("100:100:"), lsnS: 60})
 	if !ok || b != 10 {

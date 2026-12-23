@@ -43,14 +43,20 @@ type Column struct {
 	// Comparable: the engine may evaluate equality on this column itself
 	// (deterministic collation, a kind with canonical text output).
 	Comparable bool
+	// Virtual: a virtual generated column, which Postgres never replicates.
+	Virtual bool
 }
 
 type Table struct {
 	Schema  string
 	Name    string
+	OID     uint32 // changes when the table is replaced by one of its name
 	Columns []Column
 	PK      []string
-	index   map[string]int
+	// Children: partitioned, or a parent of other tables by inheritance.
+	// Changes to the children's rows are replicated under their own names.
+	Children bool
+	index    map[string]int
 }
 
 func (t *Table) Column(name string) (*Column, bool) {
@@ -126,12 +132,14 @@ type Querier interface {
 func Load(ctx context.Context, q Querier) (*Catalog, error) {
 	c := &Catalog{Tables: map[string]*Table{}, Views: map[string]View{}, Volatility: map[string]byte{}}
 	rows, err := q.Query(ctx, `
-		SELECT c.relname, a.attname, t.typname, t.typcategory,
+		SELECT c.relname, c.oid, a.attname, t.typname, t.typcategory,
 		       COALESCE(e.typname, ''), COALESCE(e.typcategory, ''),
 		       a.attnotnull,
 		       -- indkey is an int2vector, whose array form is 0-based.
 		       COALESCE((SELECT k.ord FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ord) WHERE k.attnum = a.attnum), 0),
-		       COALESCE(co.collisdeterministic, true)
+		       COALESCE(co.collisdeterministic, true),
+		       a.attgenerated = 'v',
+		       c.relkind = 'p' OR EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhparent = c.oid)
 		FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -147,18 +155,19 @@ func Load(ctx context.Context, q Querier) (*Catalog, error) {
 	pkPos := map[string][]string{}
 	for rows.Next() {
 		var tbl, name, typ, cat, elem, elemCat string
-		var notNull, deterministic bool
+		var oid uint32
+		var notNull, deterministic, virtual, children bool
 		var pos int
-		if err := rows.Scan(&tbl, &name, &typ, &cat, &elem, &elemCat, &notNull, &pos, &deterministic); err != nil {
+		if err := rows.Scan(&tbl, &oid, &name, &typ, &cat, &elem, &elemCat, &notNull, &pos, &deterministic, &virtual, &children); err != nil {
 			return nil, err
 		}
 		t := c.Tables[tbl]
 		if t == nil {
-			t = &Table{Schema: "public", Name: tbl, index: map[string]int{}}
+			t = &Table{Schema: "public", Name: tbl, OID: oid, Children: children, index: map[string]int{}}
 			c.Tables[tbl] = t
 		}
 		k := kindOf(typ, cat)
-		col := Column{Name: name, Type: typ, Kind: k, NotNull: notNull}
+		col := Column{Name: name, Type: typ, Kind: k, NotNull: notNull, Virtual: virtual}
 		if k == Array {
 			col.Elem = kindOf(elem, elemCat)
 		}

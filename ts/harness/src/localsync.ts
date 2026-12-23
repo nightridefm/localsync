@@ -17,7 +17,8 @@ import { RULES } from './fixture.ts'
 import type { Bound, Principal, Rule } from './rules.ts'
 
 const REPO = path.resolve(import.meta.dirname, '../../..')
-const SECRET = 'harness-secret'
+export const HARNESS_SECRET = 'harness-secret'
+const SECRET = HARNESS_SECRET
 export const PORT = Number(process.env.LOCALSYNC_ENGINE_PORT ?? 3141)
 const DEBUG = !!process.env.HARNESS_DEBUG
 // LOCALSYNC_DRIFT_DUMP=1: dump client and engine members on drift, without
@@ -309,6 +310,36 @@ export class LocalsyncAdapter implements Adapter {
 	async restartServer(): Promise<void> {
 		await this.stop()
 		await this.start()
+	}
+
+	/** Another engine on the same database, beside the one clients use. */
+	async startSecond(rules: Rule[]): Promise<() => Promise<void>> {
+		const rulesPath = path.join(this.dir, 'second.yaml')
+		writeFileSync(rulesPath, yamlRules(rules))
+		const url = `http://127.0.0.1:${PORT + 1000}/health`
+		const proc = spawn(
+			path.join(REPO, 'bin/engine'),
+			['serve', '--pg', PG_URL, '--rules', rulesPath, '--listen', `127.0.0.1:${PORT + 1000}`],
+			{ env: { ...process.env, LOCALSYNC_JWT_SECRET: SECRET }, stdio: 'ignore' }
+		)
+		live.add(proc)
+		const exited = new Promise((r) => proc.once('exit', r))
+		for (
+			let i = 0;
+			!(await fetch(url).then(
+				(r) => r.ok,
+				() => false
+			));
+			i++
+		) {
+			if (i > 100 || proc.exitCode !== null) throw new Error('the second engine did not start')
+			await new Promise((r) => setTimeout(r, 50))
+		}
+		return async () => {
+			proc.kill('SIGKILL')
+			await exited
+			live.delete(proc)
+		}
 	}
 
 	async expireRetention(): Promise<void> {

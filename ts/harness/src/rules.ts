@@ -31,7 +31,8 @@ export type Bound = {
 	values: string[]
 }
 
-const SHAPE = /^\s*SELECT\s+(.+?)\s+FROM\s+("?[A-Za-z_][\w]*"?)\s*(?:WHERE\s+([\s\S]+?))?\s*$/i
+const SHAPE =
+	/^\s*SELECT\s+(.+?)\s+FROM\s+("?[A-Za-z_][\w]*"?)\s*(?:(?:WHERE|ORDER\s+BY)\s+([\s\S]+?))?\s*$/i
 
 /** Replaces $name outside single-quoted literals. */
 function substitute(sql: string, fn: (name: string) => string): string {
@@ -63,7 +64,10 @@ function substitute(sql: string, fn: (name: string) => string): string {
 
 export function bind(rule: Rule, principal: Principal, want: Want): Bound {
 	const m = SHAPE.exec(rule.sql)
-	if (!m) throw new Error(`rule ${rule.name}: not of the form SELECT ... FROM t [WHERE ...]`)
+	if (!m)
+		throw new Error(
+			`rule ${rule.name}: not of the form SELECT ... FROM t [WHERE ...] [ORDER BY ...]`
+		)
 	const value = (name: string): string => {
 		if (name === 'sub') return principal.sub
 		const v = want.params?.[name]

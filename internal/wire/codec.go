@@ -9,7 +9,8 @@
 //	float    = 8 bytes little-endian IEEE 754
 //	bool     = 1 byte
 //	uuid     = 16 bytes
-//	ts       = zigzag varint microseconds since 1970 (+/-infinity: max/min int64)
+//	ts       = zigzag varint microseconds since 1970 (+/-infinity: max/min
+//	           int64; see ParseTimestamp for the last years of the range)
 //	array    = varint length + JSON text (elements typed by the element kind)
 //	other    = varint length + Postgres text form (numeric, date, json, text...)
 //	pk       = value* of the primary key columns, no bitmap (never NULL)
@@ -21,6 +22,7 @@ package wire
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -42,32 +44,44 @@ func appendZigzag(dst []byte, v int64) []byte {
 	return binary.AppendUvarint(dst, uint64(v<<1)^uint64(v>>63))
 }
 
+// badValue reaches clients, so it names the column and not the value.
+func badValue(c Column) error {
+	return fmt.Errorf("column %s holds a value that is not of kind %s, as it was when the engine started: restart the engine if its type changed", c.Name, c.Kind)
+}
+
 // AppendValue encodes one non-NULL value given as Postgres text.
 func AppendValue(dst []byte, c Column, v []byte) ([]byte, error) {
 	switch c.Kind {
 	case catalog.Int:
 		n, err := strconv.ParseInt(string(v), 10, 64)
 		if err != nil {
-			return dst, err
+			return dst, badValue(c)
 		}
 		return appendZigzag(dst, n), nil
 	case catalog.Float:
 		f, err := strconv.ParseFloat(string(v), 64)
 		if err != nil {
-			return dst, err
+			return dst, badValue(c)
 		}
 		return binary.LittleEndian.AppendUint64(dst, math.Float64bits(f)), nil
 	case catalog.Bool:
-		if len(v) == 1 && v[0] == 't' {
+		if len(v) != 1 || v[0] != 't' && v[0] != 'f' {
+			return dst, badValue(c)
+		}
+		if v[0] == 't' {
 			return append(dst, 1), nil
 		}
 		return append(dst, 0), nil
 	case catalog.UUID:
-		return appendUUID(dst, v)
+		out, err := appendUUID(dst, v)
+		if err != nil {
+			return dst, badValue(c)
+		}
+		return out, nil
 	case catalog.Timestamp:
 		us, err := ParseTimestamp(v)
 		if err != nil {
-			return dst, err
+			return dst, badValue(c)
 		}
 		return appendZigzag(dst, us), nil
 	case catalog.Array:
@@ -119,8 +133,11 @@ func hexVal(c byte) (byte, bool) {
 	return 0, false
 }
 
-// ParseTimestamp reads 'YYYY-MM-DD HH:MM:SS[.ffffff][+HH[:MM[:SS]]]' (an
-// offset-less value is UTC) into microseconds since the epoch.
+// ParseTimestamp reads 'YYYY-MM-DD HH:MM:SS[.ffffff][+HH[:MM[:SS]]][ BC]'
+// (an offset-less value is UTC) into microseconds since 1970. Years have
+// four to six digits. The last 29 years Postgres can store (from 294247)
+// do not fit and wrap to values below its first year, 4713 BC, where the
+// client recognises them.
 func ParseTimestamp(v []byte) (int64, error) {
 	s := string(v)
 	switch s {
@@ -129,17 +146,27 @@ func ParseTimestamp(v []byte) (int64, error) {
 	case "-infinity":
 		return math.MinInt64, nil
 	}
-	if len(s) < 19 || s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' {
+	s, bc := strings.CutSuffix(s, " BC")
+	y := strings.IndexByte(s, '-')
+	if y < 4 || y > 6 {
 		return 0, errors.New("bad timestamp")
 	}
-	num := func(a, b int) int {
-		n := 0
-		for i := a; i < b; i++ {
-			n = n*10 + int(s[i]-'0')
+	year := 0
+	for i := range y {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, errors.New("bad timestamp")
 		}
-		return n
+		year = year*10 + int(s[i]-'0')
 	}
-	t := time.Date(num(0, 4), time.Month(num(5, 7)), num(8, 10), num(11, 13), num(14, 16), num(17, 19), 0, time.UTC)
+	if bc {
+		year = 1 - year // there is no year 0: 1 BC comes before AD 1
+	}
+	s = s[y-4:] // from here on, as if the year had four digits
+	if len(s) < 19 || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' {
+		return 0, errors.New("bad timestamp")
+	}
+	num := func(a int) int { return int(s[a]-'0')*10 + int(s[a+1]-'0') }
+	t := time.Date(year, time.Month(num(5)), num(8), num(11), num(14), num(17), 0, time.UTC)
 	us := t.Unix() * 1_000_000
 	i := 19
 	if i < len(s) && s[i] == '.' {

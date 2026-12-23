@@ -199,15 +199,16 @@ func (u *Unit) predicateNeedsUnknown(unknown []bool) bool {
 // put records row as a member with its current values. Columns marked
 // unknown keep their stored values (a member's unchanged TOAST). Returns
 // false when it cannot: the row is not a member yet and some projected
-// value is unknown (the caller fetches the row instead).
+// value is unknown, or a value cannot be encoded. The caller fetches the
+// row instead, and a query that cannot encode it either fails the unit.
 func (u *Unit) put(row rules.Row, unknown []bool) bool {
 	key, ok := u.pk(row)
 	if !ok {
-		return true
+		return false
 	}
 	vals, known, err := u.proj.EncodeColumns(row, unknown)
 	if err != nil {
-		return true
+		return false
 	}
 	return u.putCols(key, vals, known, false)
 }
@@ -375,7 +376,7 @@ func (u *Unit) pkRestriction(c change) restriction {
 		}
 		key, ok := u.pk(row)
 		if !ok {
-			continue
+			return restriction{lsn: c.lsn, full: true}
 		}
 		r.pks = append(r.pks, key)
 		pkv := make([]string, len(u.a.Table.PK))
@@ -398,6 +399,7 @@ func (u *Unit) fastChange(c change) {
 		return
 	}
 	if c.new != nil && !c.newOK {
+		u.fetch(c)
 		return
 	}
 	newKey := c.newKey
@@ -494,8 +496,8 @@ func (u *Unit) contentChange(c change) {
 		u.ownChange(c)
 		return
 	}
-	if _, member := u.members[c.newKey]; member {
-		u.put(c.new, c.unknown)
+	if _, member := u.members[c.newKey]; member && !u.put(c.new, c.unknown) {
+		u.fetch(c)
 	}
 }
 
@@ -536,6 +538,9 @@ func (u *Unit) addRestriction(r restriction) {
 	if n := len(u.pending); n > 0 {
 		last := &u.pending[n-1]
 		if last.end() == r.lsn && (last.full || (r.sql == last.sql && !r.full)) {
+			// The same rows to ask for, but r may name a key of its own: a
+			// deleted row is known only by its key, no query returns it.
+			last.pks = append(last.pks, r.pks...)
 			return
 		}
 		if n >= maxPending {
